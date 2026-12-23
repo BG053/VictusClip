@@ -18,15 +18,21 @@
 #include <stdarg.h>
 #include <time.h>
 #include <locale.h>
+#include <functional>
+#include <wincrypt.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-pragmas"
+#include "../third_party/webview2/WebView2.h"
+#pragma clang diagnostic pop
 using namespace Gdiplus;
 
 Config g_cfg;
 static const bool g_teste = wcsstr(GetCommandLineW(), L"--teste") != nullptr;         // segunda instancia isolada, para testar sem mexer na que esta' em uso
 static const bool g_visible = g_teste && wcsstr(GetCommandLineW(), L"--visivel");
 static const wchar_t *kClass = g_teste ? L"VictusClipTeste" : L"VictusClipMain", *kPanel = g_teste ? L"VictusClipTestePainel" : L"VictusClipPanel", *kRun = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP + 1, WM_CLIP, WM_RECDONE, WM_FAIL, WM_WARN, WM_CMD, WM_REFRESH, WM_DRVDONE, WM_STATS, WM_THUMBS, WM_AWAY };
+enum { WM_TRAY = WM_APP + 1, WM_CLIP, WM_RECDONE, WM_FAIL, WM_WARN, WM_CMD, WM_REFRESH, WM_DRVDONE, WM_STATS, WM_THUMBS, WM_AWAY, WM_WEB, WM_SLID };
 enum { CMD_SAVE = 1, CMD_REC, CMD_REPLAY, CMD_PANEL, CMD_MIC, CMD_QUIT, CMD_FOLDER, CMD_OSD };
-enum { T_UI = 1, T_RETRY, T_COLOR, T_HOTKEY, T_DRIVER, T_TOAST, T_HEALTH, T_SAVE, T_IND, T_EXCL };
+enum { T_UI = 1, T_RETRY, T_COLOR, T_HOTKEY, T_DRIVER, T_TOAST, T_HEALTH, T_SAVE, T_IND, T_EXCL, T_SLIDE };
 
 // ---------- utilidades ----------
 std::wstring fmtw(const wchar_t* f, ...) { wchar_t b[4096]; va_list a; va_start(a, f); _vsnwprintf(b, 4095, f, a); b[4095] = 0; va_end(a); return b; }
@@ -42,7 +48,7 @@ void logf(const char* f, ...) {
 }
 struct Field { const wchar_t* k; int* v; int lo, hi; };
 static std::vector<Field> fields(Config& c) {
-    return {{L"replay", &c.replayOn, 0, 1}, {L"segundos", &c.replaySec, 15, 1200}, {L"mbps", &c.mbps, 4, 100}, {L"fps", &c.fps, 30, 60}, {L"somSistema", &c.sysAudio, 0, 1}, {L"microfone", &c.mic, 0, 1}, {L"volumeSistema", &c.sysVol, 0, 200}, {L"volumeMicrofone", &c.micVol, 0, 200},
+    return {{L"replay", &c.replayOn, 0, 1}, {L"segundos", &c.replaySec, 15, 1200}, {L"mbps", &c.mbps, 4, 100}, {L"fps", &c.fps, 30, 144}, {L"somSistema", &c.sysAudio, 0, 1}, {L"microfone", &c.mic, 0, 1}, {L"volumeSistema", &c.sysVol, 0, 200}, {L"volumeMicrofone", &c.micVol, 0, 200},
             {L"tela", &c.monitor, 0, 15}, {L"saturacao", &c.saturation, 0, 200}, {L"driverStudio", &c.driverStudio, 0, 1}, {L"driverLimpo", &c.driverClean, 0, 1}, {L"driverSomente", &c.driverOnly, 0, 1}, {L"driverAviso", &c.driverCheck, 0, 1}, {L"indicador", &c.indicator, 0, 1}, {L"indicadorCanto", &c.indPos, 0, 3},
             {L"tecla0", &c.hk[0], 0, 0xFFFFFFF}, {L"tecla1", &c.hk[1], 0, 0xFFFFFFF}, {L"tecla2", &c.hk[2], 0, 0xFFFFFFF}, {L"tecla3", &c.hk[3], 0, 0xFFFFFFF}, {L"tecla4", &c.hk[4], 0, 0xFFFFFFF}, {L"tecla5", &c.hk[5], 0, 0xFFFFFFF},
             {L"osd", &c.osd, 0, 1}, {L"osdPosicao", &c.osdPos, 0, 5}, {L"osdDetalhe", &c.osdLevel, 0, 2}, {L"osdGrafico", &c.osdGraph, 0, 1}, {L"osdNucleos", &c.osdCores, 0, 1}, {L"osdTamanho", &c.osdScale, 70, 200}, {L"osdContraste", &c.osdContrast, 0, 100}, {L"osdFundo", &c.osdAlpha, 0, 100}, {L"osdNosClipes", &c.osdClip, 0, 1}};
@@ -103,7 +109,8 @@ static EngineEvents events() {
     EngineEvents e; e.clipSaved = [](bool ok, std::wstring p) { postText(WM_CLIP, ok, p); }; e.recordStopped = [](bool ok, std::wstring p) { postText(WM_RECDONE, ok, p); };
     e.failed = [](std::wstring s) { postText(WM_FAIL, 0, s); }; e.warned = [](std::wstring s) { postText(WM_WARN, 0, s); }; return e;
 }
-static void refresh() { if (g_panel) InvalidateRect(g_panel, nullptr, FALSE); }
+static void webState();
+static void refresh() { if (!g_panel) return; InvalidateRect(g_panel, nullptr, FALSE); webState(); }
 static void syncEngine() {                                   // deixa o motor no estado pedido pela configuracao
     Config c = g_cfg; bool want = (c.replayOn || g_recWanted) && !g_pausedForDriver;
     later([c, want] { if (want) engineStart(c, events()); else engineStop(); PostMessageW(g_main, WM_REFRESH, 0, 0); });
@@ -210,9 +217,10 @@ static void hotkeys(bool on) {                               // o que estiver oc
 }
 
 // ---------- acoes ----------
-static void showPanel(bool toggle); static void closePanel();
+static void showPanel(bool toggle); static void closePanel(); static void dropPanel();
 static void openFolder() { if (!g_lastClip.empty() && GetFileAttributesW(g_lastClip.c_str()) != INVALID_FILE_ATTRIBUTES) { ShellExecuteW(nullptr, nullptr, L"explorer.exe", (L"/select,\"" + g_lastClip + L"\"").c_str(), nullptr, SW_SHOWNORMAL); return; } SHCreateDirectoryExW(nullptr, g_cfg.folder.c_str(), nullptr); ShellExecuteW(nullptr, L"open", g_cfg.folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
-static void saveClip() { if (!g_cfg.replayOn) { toast(L"O replay está desligado", L"Ligue com " + keyName(g_cfg.hk[2]), Amber); return; } if (!engineSaveClip(newFile(L".Clipe"))) toast(L"Ainda não há nada para salvar", L"Aguarde alguns segundos e tente de novo", Amber); }
+static void webSend(const std::wstring& j);
+static void saveClip() { if (!g_cfg.replayOn) { toast(L"O replay está desligado", L"Ligue com " + keyName(g_cfg.hk[2]), Amber); return; } if (!engineSaveClip(newFile(L".Clipe"))) webSend(L"{\"clip\":false}"), toast(L"Ainda não há nada para salvar", L"Aguarde alguns segundos e tente de novo", Amber); }
 static void toggleRecord() {
     if (g_drv.installing) return;
     if (engineStats().recording) { g_recWanted = false; bool keep = g_cfg.replayOn; later([keep] { engineRecordStop(); if (!keep) engineStop(); PostMessageW(g_main, WM_REFRESH, 0, 0); }); return; }
@@ -246,7 +254,7 @@ static void installDriver() {
 
 // ---------- painel ----------
 struct Thumb { std::wstring path; std::shared_ptr<Bitmap> bmp; }; static std::vector<Thumb> g_thumbs;           // quatro clipes mais recentes, so' com o painel aberto
-static const int kLen[] = {30, 60, 150, 300, 600}, kRate[] = {12, 20, 35, 50};
+static const int kLen[] = {30, 60, 150, 300, 600}, kRate[] = {12, 20, 35, 50, 80}, kFps[] = {30, 60, 120, 144};
 struct Hit { RectF r; int id, v; };
 static std::vector<Hit> g_hits; static int g_tab, g_focus = -1, g_hover = -1; static bool g_kb; static int g_drag; static float g_k = 1; static const float PW = 420, PH = 740;
 enum { A_CLOSE = 1, A_TAB, A_REPLAY, A_SAVE, A_REC, A_FOLDER, A_SYS, A_MIC, A_SAT, A_SATP, A_DCHECK, A_DINST, A_DCANCEL, A_DTYPE, A_DCLEAN, A_DONLY, A_DAUTO, A_LEN, A_MBPS, A_FPS, A_MON, A_HK, A_AUTO, A_DOT, A_PICK, A_OSD, A_OPOS, A_OLEV, A_OGRAPH, A_OCORES, A_OCLIP, A_OSCALE, A_OCONT, A_OALPHA, A_OALLOW, A_IPOS, A_VSYS, A_VMIC, A_THUMB };
@@ -270,6 +278,8 @@ static void loadThumbs() {                                   // miniaturas do Ex
         for (auto& c : v) { Thumb x; x.path = c.second; IShellItemImageFactory* f; if (SUCCEEDED(SHCreateItemFromParsingName(c.second.c_str(), nullptr, IID_IShellItemImageFactory, (void**)&f))) { HBITMAP h; if (SUCCEEDED(f->GetImage({176, 116}, SIIGBF_BIGGERSIZEOK, &h))) { x.bmp.reset(Bitmap::FromHBITMAP(h, nullptr)); std::unique_ptr<Bitmap> own(x.bmp->Clone(0, 0, x.bmp->GetWidth(), x.bmp->GetHeight(), PixelFormat24bppRGB)); x.bmp = std::move(own); DeleteObject(h); } f->Release(); } t->push_back(x); }
         CoUninitialize(); if (!PostMessageW(g_main, WM_THUMBS, 0, (LPARAM)t)) delete t; }).detach();
 }
+static std::wstring driverLine() { bool known = g_drv.latest.ok, newer = known && compareVersion(g_drv.installed, g_drv.latest.version) < 0; int pm = g_drv.permille;
+    return g_drv.checking ? L"Consultando a NVIDIA…" : g_drv.installing ? L"Preparando e instalando. Leva alguns minutos, a tela pode piscar. Não desligue o notebook." : g_drv.busy ? (pm >= 1000 ? L"Conferindo a assinatura da NVIDIA…" : fmtw(L"Baixando %d%% de %s", pm / 10, g_drv.latest.size.c_str())) : !g_drv.msg.empty() ? g_drv.msg : newer ? L"Há um driver novo (" + g_drv.latest.size + L")." : known ? L"Seu driver está atualizado." : L"Verifique se há um driver novo."; }
 static void drawPanel(Graphics& g) {
     Ui u{g, {}}; EngineStats s = engineStats(); bool rec = s.recording; g.Clear(Bg);
     const wchar_t* names[] = {L"VICTUSCLIP", L"Tela", L"Estatísticas", L"Driver", L"Configurações", L"Repetição instantânea", L"Áudio"};
@@ -323,7 +333,7 @@ static void drawPanel(Graphics& g) {
     } else if (g_tab == 3) {
         bool known = g_drv.latest.ok, newer = known && compareVersion(g_drv.installed, g_drv.latest.version) < 0; int pm = g_drv.permille;
         u.text(L"Instalado", RectF(20, y, 180, 18), 12.5f, Muted); u.text(L"Mais recente", RectF(210, y, 190, 18), 12.5f, Muted); y += 18; u.text(g_drv.installed.empty() ? L"—" : g_drv.installed, RectF(20, y, 180, 36), 26, Txt); u.text(known ? g_drv.latest.version : L"—", RectF(210, y, 190, 36), 26, newer ? Amber : Txt); y += 42;
-        std::wstring m = g_drv.checking ? L"Consultando a NVIDIA…" : g_drv.installing ? L"Preparando e instalando. Leva alguns minutos, a tela pode piscar. Não desligue o notebook." : g_drv.busy ? (pm >= 1000 ? L"Conferindo a assinatura da NVIDIA…" : fmtw(L"Baixando %d%% de %s", pm / 10, g_drv.latest.size.c_str())) : !g_drv.msg.empty() ? g_drv.msg : newer ? L"Há um driver novo (" + g_drv.latest.size + L")." : known ? L"Seu driver está atualizado." : L"Verifique se há um driver novo.";
+        std::wstring m = driverLine();
         u.text(m, RectF(20, y, PW - 40, 36), 13, newer ? Amber : Muted, false, 0, true); y += 40;
         if (g_drv.busy) { fillR(g, RectF(20, y, PW - 40, 6), 3, PanelC); if (pm > 0) fillR(g, RectF(20, y, std::max(6.f, (PW - 40) * pm / 1000.f), 6), 3, Cyan); } y += 18;
         if (g_drv.busy && !g_drv.installing) u.button(RectF(20, y, PW - 40, 44), L"Cancelar download", A_DCANCEL, Hi, Txt); else if (known) u.button(RectF(20, y, PW - 40, 44), newer ? L"Baixar e instalar " + g_drv.latest.version : L"Reinstalar " + g_drv.latest.version, A_DINST, newer ? Cyan : Hi, newer ? Bg : Txt, !g_drv.busy && !g_drv.checking); else u.button(RectF(20, y, PW - 40, 44), L"Verificar agora", A_DCHECK, Cyan, Bg, !g_drv.checking); y += 52;
@@ -331,10 +341,10 @@ static void drawPanel(Graphics& g) {
         u.toggle(y, L"Instalação limpa", L"Zera os ajustes e perfis da NVIDIA", g_cfg.driverClean, A_DCLEAN); y += 50;
         u.toggle(y, L"Só o driver", L"Não instala o NVIDIA App nem a telemetria", g_cfg.driverOnly, A_DONLY); y += 50; u.toggle(y, L"Avisar quando sair driver novo", L"Verifica uma vez por dia", g_cfg.driverCheck, A_DAUTO); y += 56; u.seg(y, L"Tipo de driver", {L"Game Ready", L"Studio"}, g_cfg.driverStudio, A_DTYPE, !g_drv.busy);
     } else {
-        int a = -1, b = -1; for (int i = 0; i < 5; i++) if (kLen[i] == g_cfg.replaySec) a = i; for (int i = 0; i < 4; i++) if (kRate[i] == g_cfg.mbps) b = i;
-        u.seg(y, L"Duração do clipe", {L"30 s", L"1 min", L"2,5 min", L"5 min", L"10 min"}, a, A_LEN, !rec); y += 66; u.seg(y, L"Qualidade", {L"12 Mbps", L"20 Mbps", L"35 Mbps", L"50 Mbps"}, b, A_MBPS, !rec); y += 66;
+        int a = -1, b = -1; for (int i = 0; i < 5; i++) if (kLen[i] == g_cfg.replaySec) a = i; for (int i = 0; i < 5; i++) if (kRate[i] == g_cfg.mbps) b = i; int q = -1; for (int i = 0; i < 4; i++) if (kFps[i] == g_cfg.fps) q = i;
+        u.seg(y, L"Duração do clipe", {L"30 s", L"1 min", L"2,5 min", L"5 min", L"10 min"}, a, A_LEN, !rec); y += 66; u.seg(y, L"Qualidade", {L"12 Mbps", L"20", L"35", L"50", L"80"}, b, A_MBPS, !rec); y += 66;
         auto mons = listMonitors(); if (mons.size() > 1) { std::vector<std::wstring> o; for (size_t i = 0; i < mons.size() && i < 4; i++) o.push_back(fmtw(L"Tela %d", (int)i + 1)); u.seg(y, L"", o, g_cfg.monitor, A_MON, !rec); y += 40; }
-        u.seg(y, L"", {L"30 quadros/s", L"60 quadros/s"}, g_cfg.fps == 60, A_FPS, !rec); y += 44;
+        u.seg(y, L"", {L"30 fps", L"60 fps", L"120 fps", L"144 fps"}, q, A_FPS, !rec); y += 44;
         u.text(L"Atalhos (clique para trocar, Esc cancela, Delete remove)", RectF(20, y, 380, 20), 12.5f, Muted); y += 23;
         for (int i = 0; i < 6; i++) { RectF r(20, y, PW - 40, 28); if (u.hot(r, A_HK, i) || g_capture == i) fillR(g, r, 6, PanelC); u.text(kHkName[i], RectF(28, y, 210, 28), 13, Txt); u.text(g_capture == i ? L"Pressione as teclas…" : keyName(g_cfg.hk[i]) + (g_cfg.hk[i] && !g_hkOk[i] ? L" (em uso)" : L""), RectF(200, y, PW - 228, 28), 13, g_capture == i ? Cyan : g_cfg.hk[i] && !g_hkOk[i] ? Amber : Muted, false, 2); y += 29; } y += 8;
         u.toggle(y, L"Iniciar com o Windows", L"", autostart(), A_AUTO); y += 34; u.toggle(y, L"Indicadores na tela (microfone, clipe, gravação)", L"", g_cfg.indicator, A_DOT); y += 34; u.seg(y, L"", {L"↖", L"↗", L"↙", L"↘"}, g_cfg.indPos, A_IPOS, g_cfg.indicator); y += 42; u.button(RectF(20, y, PW - 40, 34), L"Pasta: " + g_cfg.folder, A_PICK, PanelC, Txt);
@@ -357,20 +367,99 @@ static void act(int id, int v) {
     case A_SATP: { const int p[] = {100, 120, 140, 170}; setSat(p[v]); break; }
     case A_DCHECK: g_drv.installed = installedDriver(); checkDriver(true); break; case A_DINST: installDriver(); break; case A_DCANCEL: g_drv.cancel = true; break;
     case A_DTYPE: g_cfg.driverStudio = v; g_cfg.save(); g_drv.latest = {}; checkDriver(true); break; case A_DCLEAN: g_cfg.driverClean ^= 1; g_cfg.save(); break; case A_DONLY: g_cfg.driverOnly ^= 1; g_cfg.save(); break; case A_DAUTO: g_cfg.driverCheck ^= 1; g_cfg.save(); break;
-    case A_LEN: case A_MBPS: case A_FPS: case A_MON: { int& t = id == A_LEN ? g_cfg.replaySec : id == A_MBPS ? g_cfg.mbps : id == A_FPS ? g_cfg.fps : g_cfg.monitor; int n = id == A_LEN ? kLen[v] : id == A_MBPS ? kRate[v] : id == A_FPS ? (v ? 60 : 30) : v; if (t != n) { t = n; g_cfg.save(); syncEngine(); } break; }
+    case A_LEN: case A_MBPS: case A_FPS: case A_MON: { int& t = id == A_LEN ? g_cfg.replaySec : id == A_MBPS ? g_cfg.mbps : id == A_FPS ? g_cfg.fps : g_cfg.monitor; int n = id == A_LEN ? kLen[v] : id == A_MBPS ? kRate[v] : id == A_FPS ? kFps[v] : v; if (t != n) { t = n; g_cfg.save(); syncEngine(); } break; }
     case A_OSD: command(CMD_OSD); break; case A_OPOS: g_cfg.osdPos = v; g_cfg.save(); osdDraw(); break; case A_OLEV: g_cfg.osdLevel = v; g_cfg.save(); osdDraw(); break; case A_OGRAPH: g_cfg.osdGraph ^= 1; g_cfg.save(); osdDraw(); break; case A_OCORES: g_cfg.osdCores ^= 1; g_cfg.save(); osdDraw(); break; case A_OCLIP: g_cfg.osdClip ^= 1; g_cfg.save(); osdSync(); break;
     case A_OALLOW: later([] { if (!requestAllowFps()) g_fpsAsked = true; PostMessageW(g_main, WM_REFRESH, 0, 0); }); break;
     case A_HK: g_capture = v; hotkeys(false); break; case A_AUTO: setAutostart(!autostart()); break; case A_DOT: g_cfg.indicator ^= 1; g_cfg.save(); indicators(); break; case A_IPOS: g_cfg.indPos = v; g_cfg.save(); indicators(); osdDraw(); break;
     case A_PICK: { IFileOpenDialog* d; if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_IFileOpenDialog, (void**)&d))) break; d->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM); IShellItem* it; PWSTR p; if (SUCCEEDED(d->Show(g_panel)) && SUCCEEDED(d->GetResult(&it))) { if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) { g_cfg.folder = p; CoTaskMemFree(p); g_cfg.save(); } it->Release(); } d->Release(); break; }
     } refresh();
 }
+// ---- painel em Liquid Glass (WebView2) ----
+// So' existe com o painel aberto. Sem WebView2 no PC, drawPanel() acima assume.
+static bool g_slideIn; static ICoreWebView2Controller* g_wc; static ICoreWebView2* g_web; static bool g_webTry, g_webOff, g_webReady; static unsigned g_webGen;
+static const char* const kActName[] = {"", "CLOSE", "TAB", "REPLAY", "SAVE", "REC", "FOLDER", "SYS", "MIC", "SAT", "SATP", "DCHECK", "DINST", "DCANCEL", "DTYPE", "DCLEAN", "DONLY", "DAUTO", "LEN", "MBPS", "FPS", "MON", "HK", "AUTO", "DOT", "PICK", "OSD", "OPOS", "OLEV", "OGRAPH", "OCORES", "OCLIP", "OSCALE", "OCONT", "OALPHA", "OALLOW", "IPOS", "VSYS", "VMIC", "THUMB"};
+static_assert(sizeof kActName / sizeof *kActName == A_THUMB + 1, "nomes das acoes fora de ordem");
+template <class I, class... A> struct Handler : I {           // COM minimo para os avisos do WebView2
+    std::function<HRESULT(A...)> f; IID id; std::atomic<ULONG> n{1};
+    Handler(const IID& i, std::function<HRESULT(A...)> g) : f(std::move(g)), id(i) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID r, void** o) override { if (r == IID_IUnknown || r == id) { *o = this; AddRef(); return S_OK; } *o = nullptr; return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++n; } ULONG STDMETHODCALLTYPE Release() override { ULONG k = --n; if (!k) delete this; return k; }
+    HRESULT STDMETHODCALLTYPE Invoke(A... a) override { return f(a...); }
+    virtual ~Handler() {}
+};
+static const IID kEnvDone = {0x4e8a3389, 0xc9d8, 0x4bd2, {0xb6, 0xb5, 0x12, 0x4f, 0xee, 0x6c, 0xc1, 0x4d}}, kCtlDone = {0x6c4819f3, 0xc9b7, 0x4260, {0x81, 0x27, 0xc9, 0xf5, 0xbd, 0xe7, 0xf6, 0x8c}}, kMsg = {0x57213f19, 0x00e6, 0x49fa, {0x8e, 0x07, 0x89, 0x8e, 0xa0, 0x1e, 0xcb, 0xd2}}, kFail = {0x79e0aea4, 0x990b, 0x42d9, {0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1}};
+static std::wstring js(const std::wstring& s) { std::wstring o = L"\""; for (wchar_t c : s) { if (c == L'"' || c == L'\\') { o += L'\\'; o += c; } else if (c < 32) o += fmtw(L"\\u%04x", c); else o += c; } return o + L"\""; }
+static void webSend(const std::wstring& j) { if (g_web && g_webReady) g_web->PostWebMessageAsJson(j.c_str()); }
+static void webState() {
+    if (!g_web || !g_webReady) return; auto s = engineStats(); auto& c = g_cfg; int len = -1, rate = -1; for (int i = 0; i < 5; i++) if (kLen[i] == c.replaySec) len = i; for (int i = 0; i < 5; i++) if (kRate[i] == c.mbps) rate = i; int fq = -1; for (int i = 0; i < 4; i++) if (kFps[i] == c.fps) fq = i;
+    bool bad = false, known = g_drv.latest.ok, newer = known && compareVersion(g_drv.installed, g_drv.latest.version) < 0; std::wstring keys; for (int i = 0; i < 6; i++) { bool busy = c.hk[i] && !g_hkOk[i] && g_capture < 0; bad |= busy; keys += (i ? L"," : L"") + (L"{\"name\":" + js(kHkName[i])) + L",\"key\":" + js(c.hk[i] ? keyName(c.hk[i]) : L"") + (busy ? L",\"busy\":true}" : L",\"busy\":false}"); }
+    std::wstring warn = !g_exclusive.empty() && (c.osd || c.indicator) ? g_exclusive + L" está em tela cheia exclusiva, que esconde a sobreposição. Nas opções de vídeo do jogo, escolha \"Tela cheia em janela\"." : bad ? L"Outro programa está usando alguns atalhos. Feche-o ou troque os atalhos em Configurações." : L"";
+    auto b = [](bool v) { return v ? L"true" : L"false"; }; std::wstring j = L"{\"state\":{"; auto num = [&](const wchar_t* k, int v) { j += fmtw(L"\"%ls\":%d,", k, v); }; auto str = [&](const wchar_t* k, const std::wstring& v) { j += fmtw(L"\"%ls\":", k) + js(v) + L","; }; auto boo = [&](const wchar_t* k, bool v) { j += fmtw(L"\"%ls\":%ls,", k, b(v)); };
+    num(L"replayOn", c.replayOn); boo(L"running", s.running); num(L"buffered", (int)s.bufferedSec); num(L"replaySec", c.replaySec); num(L"lenIdx", len); str(L"clipLen", dur(c.replaySec)); boo(L"recording", s.recording); num(L"recSec", (int)s.recordSec); str(L"status", g_status); str(L"warn", warn);
+    num(L"sys", c.sysAudio); num(L"mic", c.mic); num(L"sysVol", c.sysVol); num(L"micVol", c.micVol); num(L"sat", c.saturation); boo(L"satOk", g_colorOk);
+    num(L"osd", c.osd); num(L"osdPos", c.osdPos); num(L"osdLevel", c.osdLevel); num(L"osdGraph", c.osdGraph); num(L"osdCores", c.osdCores); num(L"osdClip", c.osdClip); num(L"osdScale", c.osdScale); num(L"osdContrast", c.osdContrast); num(L"osdAlpha", c.osdAlpha); boo(L"fpsDenied", c.osd && statsGet().fpsDenied); boo(L"fpsAsked", g_fpsAsked);
+    j += L"\"drv\":{"; str(L"installed", g_drv.installed); str(L"latest", known ? g_drv.latest.version : L""); str(L"line", driverLine()); boo(L"newer", newer); boo(L"busy", g_drv.busy); boo(L"installing", g_drv.installing); boo(L"checking", g_drv.checking); j += fmtw(L"\"pm\":%d},", g_drv.permille.load());
+    num(L"clean", c.driverClean); num(L"only", c.driverOnly); num(L"auto", c.driverCheck); num(L"studio", c.driverStudio); num(L"rateIdx", rate); num(L"fpsIdx", fq); num(L"monitors", (int)listMonitors().size()); num(L"monitor", c.monitor); num(L"capture", g_capture); boo(L"autostart", autostart()); num(L"dot", c.indicator); num(L"indPos", c.indPos); str(L"folder", c.folder);
+    j += L"\"keys\":[" + keys + L"]}}"; webSend(j);
+}
+static void webThumbs() {                                    // miniaturas em JPEG dentro da propria mensagem
+    if (!g_web || !g_webReady) return; CLSID jpg = {0x557cf401, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}}; std::wstring j = L"{\"thumbs\":[";
+    for (size_t i = 0; i < g_thumbs.size(); i++) { if (i) j += L","; IStream* st = nullptr; HGLOBAL h; std::wstring d; if (g_thumbs[i].bmp && SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &st))) { if (g_thumbs[i].bmp->Save(st, &jpg, nullptr) == Ok && SUCCEEDED(GetHGlobalFromStream(st, &h))) { STATSTG ss; st->Stat(&ss, STATFLAG_NONAME); DWORD in = ss.cbSize.LowPart, n = 0; void* p = GlobalLock(h); CryptBinaryToStringW((BYTE*)p, in, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &n); d.resize(n); CryptBinaryToStringW((BYTE*)p, in, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, &d[0], &n); d.resize(n); GlobalUnlock(h); } st->Release(); } j += d.empty() ? L"null" : L"\"data:image/jpeg;base64," + d + L"\""; }
+    webSend(j + L"]}");
+}
+static void setKey(int k, int md) {                          // tecla apertada durante a troca de atalho
+    if (g_capture < 0) return; if (k == VK_ESCAPE && !md) g_capture = -1; else if (k == VK_DELETE && !md) { g_cfg.hk[g_capture] = 0; g_capture = -1; } else if (md || (k >= VK_F1 && k <= VK_F24)) { int v = MAKELONG(k, md); for (auto& x : g_cfg.hk) if (x == v) x = 0; g_cfg.hk[g_capture] = v; g_capture = -1; } else return;
+    g_cfg.save(); hotkeys(true); refresh();
+}
+static void webMessage(const std::wstring& m) {
+    wchar_t id[16]; int a = 0, b = 0; if (swscanf(m.c_str(), L"%15ls %d %d", id, &a, &b) < 2) return; std::string n; for (wchar_t* p = id; *p; p++) n += (char)*p;
+    if (n == "READY") { g_webReady = true; webState(); webThumbs(); if (g_slideIn) SetTimer(g_panel, T_SLIDE, 160, nullptr); return; } if (n == "KEY") { if (a > 0 && a < 256 && b >= 0 && b < 8) setKey(a, b); return; } if (n == "DOPEN") { if (!g_drv.latest.ok) checkDriver(true); return; }
+    int k = 0; for (int i = 1; i <= A_THUMB; i++) if (n == kActName[i]) k = i; if (!k || a < 0 || a > 200) return;
+    if (g_capture >= 0 && k != A_HK) { g_capture = -1; hotkeys(true); }
+    if (k == A_SAT) { setSat(a); return; } if (isSlider(k)) { slide(k, k == A_OSCALE ? (a - 70) / 130.f : k == A_VSYS || k == A_VMIC ? a / 200.f : a / 100.f); return; }
+    if ((k == A_LEN && a > 4) || (k == A_MBPS && a > 4) || ((k == A_FPS || k == A_SATP || k == A_IPOS) && a > 3) || ((k == A_HK || k == A_OPOS) && a > 5) || (k == A_OLEV && a > 2) || (k == A_DTYPE && a > 1) || (k == A_MON && a >= (int)listMonitors().size())) return;
+    if (k == A_SAVE && (!g_cfg.replayOn || !engineStats().running)) { webSend(L"{\"clip\":false}"); return; } act(k, a);
+}
+static void webFail(const char* why, HRESULT hr) { logf("painel sem WebView2 (%s, 0x%08lx): usando o painel nativo", why, (unsigned long)hr); g_webOff = true; g_webTry = false; refresh(); if (g_panel && g_slideIn) SetTimer(g_panel, T_SLIDE, 1, nullptr); }
+static void webClose() { g_webGen++; g_webReady = g_webTry = false; if (g_web) { g_web->Release(); g_web = nullptr; } if (g_wc) { g_wc->Close(); g_wc->Release(); g_wc = nullptr; } }
+static bool resource(int id, const void*& p, DWORD& n) { HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(id), (LPCWSTR)RT_RCDATA); if (!r) return false; n = SizeofResource(nullptr, r); p = LockResource(LoadResource(nullptr, r)); return p && n; }
+static HMODULE webLoader() {                                 // a DLL da Microsoft vai dentro do .exe
+    static HMODULE m; if (m) return m; const void* p; DWORD n, w = 0; if (!resource(101, p, n)) return nullptr; std::wstring f = appDataDir() + L"\\WebView2Loader.dll"; HANDLE h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr); if (h == INVALID_HANDLE_VALUE) return nullptr; bool ok = WriteFile(h, p, n, &w, nullptr) && w == n; CloseHandle(h); return ok ? m = LoadLibraryW(f.c_str()) : nullptr;
+}
+static void webOpen() {
+    if (g_webOff || !g_panel) return; HMODULE m = webLoader(); if (!m) { webFail("DLL", GetLastError()); return; }
+    auto create = (HRESULT(STDAPICALLTYPE*)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions*, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*))(void*)GetProcAddress(m, "CreateCoreWebView2EnvironmentWithOptions"); if (!create) { webFail("funcao", 0); return; }
+    unsigned gen = ++g_webGen; g_webTry = true;
+    auto* env = new Handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment*>(kEnvDone, [gen](HRESULT hr, ICoreWebView2Environment* e) -> HRESULT {
+        if (gen != g_webGen || !g_panel) return S_OK; if (FAILED(hr) || !e) { webFail("ambiente", hr); return S_OK; }
+        auto* ctl = new Handler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>(kCtlDone, [gen](HRESULT hr, ICoreWebView2Controller* c) -> HRESULT {
+            if (gen != g_webGen || !g_panel) { if (c) c->Close(); return S_OK; } if (FAILED(hr) || !c) { webFail("janela", hr); return S_OK; }
+            g_wc = c; c->AddRef(); c->get_CoreWebView2(&g_web); RECT r; GetClientRect(g_panel, &r); c->put_Bounds(r); c->put_ZoomFactor(g_k * 96. / GetDpiForSystem());
+            ICoreWebView2Settings* st; if (SUCCEEDED(g_web->get_Settings(&st))) { st->put_AreDevToolsEnabled(FALSE); st->put_AreDefaultContextMenusEnabled(FALSE); st->put_IsStatusBarEnabled(FALSE); st->put_IsZoomControlEnabled(FALSE); st->Release(); }
+            ICoreWebView2Controller2* c2; const IID i2 = {0xc979903e, 0xd4ca, 0x4228, {0x92, 0xeb, 0x47, 0xee, 0x3f, 0xa9, 0x6e, 0xab}}; if (SUCCEEDED(c->QueryInterface(i2, (void**)&c2))) { c2->put_DefaultBackgroundColor({255, 12, 15, 14}); c2->Release(); }
+            EventRegistrationToken t; auto* msg = new Handler<ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs*>(kMsg, [](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* a) -> HRESULT { LPWSTR s; if (SUCCEEDED(a->TryGetWebMessageAsString(&s))) { postText(WM_WEB, 0, s); CoTaskMemFree(s); } return S_OK; }); g_web->add_WebMessageReceived(msg, &t); msg->Release();
+            auto* bad = new Handler<ICoreWebView2ProcessFailedEventHandler, ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*>(kFail, [](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) -> HRESULT { PostMessageW(g_main, WM_WEB, 1, 0); return S_OK; }); g_web->add_ProcessFailed(bad, &t); bad->Release();
+            const void* p; DWORD n; if (!resource(100, p, n)) { webFail("pagina", 0); return S_OK; } int k = MultiByteToWideChar(CP_UTF8, 0, (const char*)p, n, nullptr, 0); std::wstring html(k, 0); MultiByteToWideChar(CP_UTF8, 0, (const char*)p, n, &html[0], k); HRESULT nv = g_web->NavigateToString(html.c_str()); if (FAILED(nv)) { webFail("pagina", nv); return S_OK; }
+            if (GetForegroundWindow() == g_panel) c->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); return S_OK; });
+        hr = e->CreateCoreWebView2Controller(g_panel, ctl); ctl->Release(); if (FAILED(hr)) webFail("janela", hr); return S_OK; });
+    HRESULT hr = create(nullptr, (appDataDir() + L"\\painel").c_str(), nullptr, env); env->Release(); if (FAILED(hr)) webFail("ambiente", hr);
+}
+static std::atomic<unsigned> g_slideGen{0}; static bool g_closing; static int g_homeX;
+static void slidePanel(bool in) {                            // desliza a janela junto com o monitor, fora da thread das mensagens
+    unsigned gen = ++g_slideGen; HWND w = g_panel; RECT r; GetWindowRect(w, &r); int from = r.left, to = in ? g_homeX : g_homeX - (int)(r.right - r.left), y = r.top; double ms = in ? 520 : 320;
+    std::thread([=] { LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a); int last = from;
+        for (;;) { if (gen != g_slideGen) return; QueryPerformanceCounter(&b); double t = std::min(1.0, (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart / ms), e = in ? 1 - pow(1 - t, 4) : t * t * (3 - 2 * t); int x = from + (int)lround((to - from) * e);
+            if (x != last) SetWindowPos(w, nullptr, last = x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); if (t >= 1) break; if (FAILED(DwmFlush())) Sleep(7); }
+        PostMessageW(w, WM_SLID, in, gen); }).detach();
+}
+static void slideInOnce() { if (g_panel && g_slideIn && !g_closing) { g_slideIn = false; KillTimer(g_panel, T_SLIDE); slidePanel(true); } }
 static ULONGLONG g_awayAt;                                  // quando o painel se escondeu por perder o foco
 static LRESULT CALLBACK panelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     auto at = [&] { float x = GET_X_LPARAM(lp) / g_k, y = GET_Y_LPARAM(lp) / g_k; for (int i = (int)g_hits.size() - 1; i >= 0; i--) if (g_hits[i].r.Contains(x, y)) return i; return -1; };
     switch (m) {
-    case WM_PAINT: { PAINTSTRUCT ps; HDC d = BeginPaint(w, &ps); RECT r; GetClientRect(w, &r); HDC mdc = CreateCompatibleDC(d); HBITMAP b = CreateCompatibleBitmap(d, r.right, r.bottom); auto o = SelectObject(mdc, b); { Graphics g(mdc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit); g.ScaleTransform(g_k, g_k); drawPanel(g); } BitBlt(d, 0, 0, r.right, r.bottom, mdc, 0, 0, SRCCOPY); SelectObject(mdc, o); DeleteObject(b); DeleteDC(mdc); EndPaint(w, &ps); return 0; }
+    case WM_PAINT: { PAINTSTRUCT ps; HDC d = BeginPaint(w, &ps); if (g_webTry) { RECT r; GetClientRect(w, &r); HBRUSH b = CreateSolidBrush(RGB(12, 15, 14)); FillRect(d, &r, b); DeleteObject(b); EndPaint(w, &ps); return 0; } RECT r; GetClientRect(w, &r); HDC mdc = CreateCompatibleDC(d); HBITMAP b = CreateCompatibleBitmap(d, r.right, r.bottom); auto o = SelectObject(mdc, b); { Graphics g(mdc); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit); g.ScaleTransform(g_k, g_k); drawPanel(g); } BitBlt(d, 0, 0, r.right, r.bottom, mdc, 0, 0, SRCCOPY); SelectObject(mdc, o); DeleteObject(b); DeleteDC(mdc); EndPaint(w, &ps); return 0; }
     case WM_ERASEBKGND: return 1;
-    case WM_TIMER: { bool click = (GetAsyncKeyState(VK_LBUTTON) & 0x8001) != 0; POINT p; RECT r; GetCursorPos(&p); GetWindowRect(w, &r); if (click && !PtInRect(&r, p) && GetForegroundWindow() != w) PostMessageW(w, WM_AWAY, 0, 0); refresh(); return 0; }   // sem foco (janela de administrador na frente) nao chega WM_ACTIVATE
+    case WM_TIMER: if (wp == T_SLIDE) { slideInOnce(); return 0; } else { bool click = (GetAsyncKeyState(VK_LBUTTON) & 0x8001) != 0; POINT p; RECT r; GetCursorPos(&p); GetWindowRect(w, &r); if (click && !PtInRect(&r, p) && GetForegroundWindow() != w) PostMessageW(w, WM_AWAY, 0, 0); refresh(); return 0; }   // sem foco (janela de administrador na frente) nao chega WM_ACTIVATE
     case WM_NCHITTEST: { POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}; ScreenToClient(w, &p); return HTCLIENT; }
     case WM_MOUSEMOVE: if (g_drag) slide(g_drag, (GET_X_LPARAM(lp) / g_k - 20) / (PW - 40)); else { int h = at(); if (h != g_hover) { g_hover = h; refresh(); } TRACKMOUSEEVENT t{sizeof t, TME_LEAVE, w, 0}; TrackMouseEvent(&t); } return 0;
     case WM_MOUSELEAVE: g_hover = -1; refresh(); return 0;
@@ -380,28 +469,33 @@ static LRESULT CALLBACK panelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     case WM_SYSCHAR: return 0;
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
         if (g_capture >= 0) {
-            int k = (int)wp; if (k == VK_CONTROL || k == VK_MENU || k == VK_SHIFT || k == VK_LWIN || k == VK_RWIN) return 0; int md = (GetKeyState(VK_CONTROL) < 0 ? MOD_CONTROL : 0) | (GetKeyState(VK_MENU) < 0 ? MOD_ALT : 0) | (GetKeyState(VK_SHIFT) < 0 ? MOD_SHIFT : 0);
-            if (k == VK_ESCAPE && !md) g_capture = -1; else if (k == VK_DELETE && !md) { g_cfg.hk[g_capture] = 0; g_capture = -1; } else if (md || (k >= VK_F1 && k <= VK_F24)) { int v = MAKELONG(k, md); for (auto& x : g_cfg.hk) if (x == v) x = 0; g_cfg.hk[g_capture] = v; g_capture = -1; } else return 0;
-            g_cfg.save(); hotkeys(true); return 0; }
+            int k = (int)wp; if (k == VK_CONTROL || k == VK_MENU || k == VK_SHIFT || k == VK_LWIN || k == VK_RWIN) return 0; setKey(k, (GetKeyState(VK_CONTROL) < 0 ? MOD_CONTROL : 0) | (GetKeyState(VK_MENU) < 0 ? MOD_ALT : 0) | (GetKeyState(VK_SHIFT) < 0 ? MOD_SHIFT : 0)); return 0; }
         if (m == WM_SYSKEYDOWN) break;
         if (wp == VK_ESCAPE) { if (g_tab) act(A_TAB, 0); else closePanel(); } else if (wp == VK_TAB && !g_hits.empty()) { g_kb = true; int n = (int)g_hits.size(); g_focus = (g_focus + (GetKeyState(VK_SHIFT) < 0 ? n - 1 + (g_focus < 0) : 1)) % n; refresh(); }
         else if (g_focus >= 0 && g_focus < (int)g_hits.size()) { Hit h = g_hits[g_focus]; if ((wp == VK_RETURN || wp == VK_SPACE) && !isSlider(h.id)) act(h.id, h.v); if (isSlider(h.id) && (wp == VK_LEFT || wp == VK_RIGHT)) slide(h.id, 0, wp == VK_LEFT ? -1 : 1); } return 0;
-    case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) PostMessageW(w, WM_AWAY, 0, 0); break;
-    case WM_AWAY: if (GetForegroundWindow() != w && IsWindowEnabled(w)) { g_awayAt = GetTickCount64(); closePanel(); } return 0;   // clicou fora; desativada = escolhendo a pasta
+    case WM_ACTIVATE: if (LOWORD(wp) == WA_INACTIVE) PostMessageW(w, WM_AWAY, 0, 0); else if (g_wc) g_wc->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); break;
+    case WM_AWAY: if (HWND fg = GetForegroundWindow(); fg != w && GetAncestor(fg, GA_ROOT) != w && IsWindowEnabled(w)) { g_awayAt = GetTickCount64(); closePanel(); } return 0;   // clicou fora; desativada = escolhendo a pasta
+    case WM_SLID: if (!wp && g_closing && (unsigned)lp == g_slideGen) dropPanel(); return 0;
     case WM_CLOSE: closePanel(); return 0;
-    case WM_DESTROY: g_panel = nullptr; g_thumbs.clear(); if (g_capture >= 0) { g_capture = -1; hotkeys(true); } return 0;
+    case WM_DESTROY: webClose(); g_panel = nullptr; g_thumbs.clear(); if (g_capture >= 0) { g_capture = -1; hotkeys(true); } return 0;
     }
     return DefWindowProcW(w, m, wp, lp);
 }
-static void closePanel() { if (!g_panel) return; DestroyWindow(g_panel); SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); }
+static bool canSlide() { BOOL a = TRUE; SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &a, 0); POINT p{g_homeX - 8, 8}; return a && !MonitorFromPoint(p, MONITOR_DEFAULTTONULL); }   // sem animacao no Windows, ou com outra tela a esquerda: abre direto
+static void dropPanel() { if (!g_panel) return; g_slideGen++; g_closing = false; webClose(); DestroyWindow(g_panel); SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); }
+static void closePanel() { if (!g_panel || g_closing) return; if (!canSlide()) { dropPanel(); return; } g_closing = true; slidePanel(false); }
 static void showPanel(bool toggle) {
+    if (g_closing) dropPanel();
     if (g_panel) { if (toggle && (GetForegroundWindow() == g_panel || GetActiveWindow() == g_panel)) closePanel(); else SetForegroundWindow(g_panel); return; }
     POINT c; GetCursorPos(&c); MONITORINFO mi{}; mi.cbSize = sizeof mi; GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi); g_k = GetDpiForSystem() / 96.f; g_k = std::min(g_k, (mi.rcMonitor.bottom - mi.rcMonitor.top) / PH); int W = (int)(PW * g_k), H = mi.rcMonitor.bottom - mi.rcMonitor.top; g_tab = 0; loadThumbs();
     g_hover = g_focus = -1; g_kb = false; g_drv.installed = installedDriver();
-    g_panel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kPanel, L"VictusClip", WS_POPUP, mi.rcMonitor.left, mi.rcMonitor.top, W, H, nullptr, nullptr, g_inst, nullptr);
+    g_homeX = mi.rcMonitor.left; g_slideIn = canSlide();
+    g_panel = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kPanel, L"VictusClip", WS_POPUP, g_slideIn ? g_homeX - W + 1 : g_homeX, mi.rcMonitor.top, W, H, nullptr, nullptr, g_inst, nullptr);
     GetAsyncKeyState(VK_LBUTTON);                             // esquece o clique que abriu o painel
     int round = 1; DwmSetWindowAttribute(g_panel, 33, &round, 4); BOOL dark = TRUE; DwmSetWindowAttribute(g_panel, 20, &dark, 4); SetTimer(g_panel, T_UI, 500, nullptr); ShowWindow(g_panel, SW_SHOW);
-    DWORD ft = GetWindowThreadProcessId(GetForegroundWindow(), nullptr), me = GetCurrentThreadId(); AttachThreadInput(ft, me, TRUE); SetForegroundWindow(g_panel); SetFocus(g_panel); AttachThreadInput(ft, me, FALSE); if (g_tab == 3 && !g_drv.latest.ok) checkDriver(true);
+    DWORD ft = GetWindowThreadProcessId(GetForegroundWindow(), nullptr), me = GetCurrentThreadId(); AttachThreadInput(ft, me, TRUE); SetForegroundWindow(g_panel); SetFocus(g_panel); AttachThreadInput(ft, me, FALSE);
+    if (g_slideIn) SetTimer(g_panel, T_SLIDE, g_webOff ? 1 : 2500, nullptr);   // entra quando a pagina avisar que esta' pronta
+    webOpen();
 }
 
 // ---------- janela principal (invisivel) ----------
@@ -409,7 +503,8 @@ static LRESULT CALLBACK mainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == g_taskbar && g_taskbar) { tray(NIM_ADD); return 0; }
     switch (m) {
     case WM_HOTKEY: { const int c[] = {CMD_SAVE, CMD_REC, CMD_REPLAY, CMD_PANEL, CMD_MIC, CMD_OSD}; if (wp >= 1 && wp <= 6) command(c[wp - 1]); return 0; }
-    case WM_THUMBS: { auto* t = (std::vector<Thumb>*)lp; if (g_panel) g_thumbs = *t; delete t; refresh(); return 0; }
+    case WM_WEB: { auto* p = (std::wstring*)lp; if (wp == 1) { webClose(); webFail("processo", 0); } else if (g_panel) webMessage(*p); delete p; return 0; }
+    case WM_THUMBS: { auto* t = (std::vector<Thumb>*)lp; if (g_panel) g_thumbs = *t; delete t; webThumbs(); refresh(); return 0; }
     case WM_STATS: osdDraw(); return 0;
     case WM_CMD: command((int)wp); return 0; case WM_COMMAND: command(LOWORD(wp)); return 0;
     case WM_TRAY:
@@ -417,7 +512,7 @@ static LRESULT CALLBACK mainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (lp == WM_RBUTTONUP) { HMENU h = CreatePopupMenu(); auto s = engineStats(); auto add = [&](int id, std::wstring t, int k, UINT f = 0) { if (k >= 0 && g_cfg.hk[k]) t += L"\t" + keyName(g_cfg.hk[k]); AppendMenuW(h, MF_STRING | f, id, t.c_str()); };
             add(CMD_SAVE, L"Salvar clipe", 0, g_cfg.replayOn ? 0 : MF_GRAYED); add(CMD_REC, s.recording ? L"Parar gravação" : L"Gravar", 1); add(CMD_REPLAY, L"Replay instantâneo", 2, g_cfg.replayOn ? MF_CHECKED : 0); add(CMD_MIC, L"Microfone", 4, g_cfg.mic ? MF_CHECKED : 0); add(CMD_OSD, L"Estatísticas na tela", 5, g_cfg.osd ? MF_CHECKED : 0); AppendMenuW(h, MF_SEPARATOR, 0, nullptr); add(CMD_PANEL, L"Abrir painel", 3); add(CMD_FOLDER, L"Abrir pasta dos clipes", -1); AppendMenuW(h, MF_SEPARATOR, 0, nullptr); add(CMD_QUIT, L"Sair", -1, g_drv.installing ? MF_GRAYED : 0);
             POINT p; GetCursorPos(&p); SetForegroundWindow(w); TrackPopupMenu(h, TPM_RIGHTBUTTON, p.x, p.y, 0, w, nullptr); PostMessageW(w, WM_NULL, 0, 0); DestroyMenu(h); } return 0;
-    case WM_CLIP: { auto* p = (std::wstring*)lp; if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Clipe salvo", p->substr(p->find_last_of(L'\\') + 1), Good); } else toast(L"O clipe não foi salvo", L"Confira o espaço livre no disco", Red); delete p; refresh(); return 0; }
+    case WM_CLIP: { auto* p = (std::wstring*)lp; webSend(wp ? L"{\"clip\":true}" : L"{\"clip\":false}"); if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Clipe salvo", p->substr(p->find_last_of(L'\\') + 1), Good); } else toast(L"O clipe não foi salvo", L"Confira o espaço livre no disco", Red); delete p; refresh(); return 0; }
     case WM_RECDONE: { auto* p = (std::wstring*)lp; if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Gravação salva", p->substr(p->find_last_of(L'\\') + 1), Good); } else toast(L"A gravação teve erro de escrita", L"Confira o espaço livre no disco", Red); delete p; g_recWanted = false; tray(NIM_MODIFY); indicators(); refresh(); return 0; }
     case WM_FAIL: { auto* p = (std::wstring*)lp; g_status = *p; delete p; later([] { engineStop(); PostMessageW(g_main, WM_REFRESH, 0, 0); }); g_recWanted = false; if (g_retries++ < 6) SetTimer(w, T_RETRY, 5000, nullptr); else toast(L"A captura parou", g_status, Red); return 0; }   // driver reiniciou, etc.: tenta religar
     case WM_WARN: { auto* p = (std::wstring*)lp; toast(L"Aviso", *p, Amber); delete p; return 0; }

@@ -12,7 +12,7 @@ Um substituto leve para o NVIDIA App em notebooks: replay instantâneo, gravaç�
 
 ## Instalar
 
-Baixe o **VictusClip-Setup** em [Releases](https://github.com/BG053/VictusClip/releases/latest). Precisa de Windows 10 2004 ou mais novo e de uma placa NVIDIA com NVENC.
+Baixe o **VictusClip-Setup** em [Releases](https://github.com/BG053/VictusClip/releases/latest). Precisa de Windows 10 2004 ou mais novo e de uma placa NVIDIA com NVENC. O painel usa o WebView2, que já vem no Windows 11; sem ele, abre uma versão simples.
 
 ## Atalhos
 
@@ -33,21 +33,21 @@ Alguns coincidem com os do NVIDIA App. Com ele aberto, esses ficam ocupados; o V
 
 - **Áudio:** volume separado do microfone e do computador nos clipes, de 0 a 200%.
 - **Indicadores:** ícones de microfone, clipe e gravação no canto da tela que você escolher.
-- **Captura:** clipes de 30 s a 10 min e gravação sem limite, em MP4 (H.264 e AAC), a 30 ou 60 quadros/s. Se o PC desligar no meio, o que já foi gravado continua legível.
+- **Captura:** clipes de 30 s a 10 min e gravação sem limite, em MP4 (H.264 e AAC), de 30 a 144 quadros/s. Se o PC desligar no meio, o que já foi gravado continua legível.
 - **Tela:** saturação de 0 a 200% no hardware de vídeo. Não altera a cor dos clipes.
 - **Estatísticas:** FPS (atual, 1% pior e 1% melhor), CPU (uso, núcleos, clock, temperatura), GPU, VRAM e RAM por cima do jogo. Usa os eventos do Windows, sem injetar nada no jogo. O Windows exige uma permissão, dada uma vez pelo instalador ou pelo painel. Não aparece sobre jogos em tela cheia exclusiva; use "tela cheia em janela" nas opções do jogo.
 - **Driver:** consulta o site da NVIDIA, baixa, confere a assinatura digital e instala. Opções de instalação limpa e de instalar só o driver, sem o NVIDIA App.
 
 ## Consumo medido
 
-Victus 15 (i5-13420H, RTX 3050 6GB), 1080p60 com replay ligado, na área de trabalho, com o painel fechado e as estatísticas desligadas: cerca de 1,2% da CPU e 40 MB de RAM em uso no processo. O replay fica em um arquivo temporário, que o Windows mantém em cache e que some ao fechar o app.
+Victus 15 (i5-13420H, RTX 3050 6GB), 1080p60 com replay ligado, na área de trabalho, com o painel fechado e as estatísticas desligadas: cerca de 1,2% da CPU e 40 MB de RAM em uso no processo. O painel só ocupa memória enquanto está aberto (cerca de 230 MB); fechado, volta a zero. A 144 quadros/s o uso de CPU sobe para cerca de 2%. O replay fica em um arquivo temporário, que o Windows mantém em cache e que some ao fechar o app.
 
 ## Compilar
 
-Instale o [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) em `%LOCALAPPDATA%\Programs\llvm-mingw` (ou aponte `LLVM_MINGW`) e rode `build.cmd`. O cabeçalho da Intel (IGCL) é baixado na primeira compilação por causa da licença dele.
+Instale o [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) em `%LOCALAPPDATA%\Programs\llvm-mingw` (ou aponte `LLVM_MINGW`) e o Node.js, e rode `build.cmd`. A interface fica em `ui/`; depois de mexer nela, rode `npm run build` lá dentro antes. O cabeçalho da Intel (IGCL) é baixado na primeira compilação por causa da licença dele.
 
 `VictusClip.exe --test 10 C:\pasta --sync` grava 10 s com um padrão de teste para conferir a sincronia entre som e imagem.
 
 ## Licença
 
-MIT. `third_party/nvEncodeAPI.h` é da NVIDIA, também sob MIT.
+MIT. `third_party/nvEncodeAPI.h` é da NVIDIA, também sob MIT. O painel usa o [Liquid Glass UI](https://liquidglass.onemorethink.dev) (MIT) e o Microsoft Edge WebView2 (licença em `third_party/webview2`).

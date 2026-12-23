@@ -1,6 +1,8 @@
 #include <windows.h>
 1 ICON "icon.ico"
 1 RT_MANIFEST "app.manifest"
+100 RCDATA "../ui/dist/index.html"
+101 RCDATA "../third_party/webview2/WebView2Loader.dll"
 1 VERSIONINFO
 FILEVERSION 1,0,0,0
 PRODUCTVERSION 1,0,0,0

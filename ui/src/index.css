@@ -1,0 +1,12 @@
+@import "tailwindcss";
+
+@theme { --color-lime: #86cc1e; --color-sub: #a3aaa6; --color-panel: #0c0f0e; }
+
+html, body, #root { height: 100%; }
+body { margin: 0; overflow: hidden; background: #0c0f0e; color: #f4f6f4; font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif; user-select: none; cursor: default; }
+:focus-visible { outline: 2px solid #f4f6f4; outline-offset: 2px; }
+input[type="range"] { appearance: none; height: 24px; width: 100%; background: transparent; }
+input[type="range"]::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: var(--track); }
+input[type="range"]::-webkit-slider-thumb { appearance: none; width: 20px; height: 20px; margin-top: -7px; border-radius: 10px; background: #f4f6f4; border: 3px solid #0c0f0e; }
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-thumb { background: #ffffff26; border-radius: 4px; }

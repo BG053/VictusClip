@@ -2,3 +2,6 @@ build/
 third_party/igcl_api.h
 *.exe
 installer/Output/
+ui/node_modules/
+ui/dist/
+!third_party/webview2/WebView2Loader.dll

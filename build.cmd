@@ -5,6 +5,12 @@ cd /d "%~dp0"
 if not defined LLVM_MINGW set "LLVM_MINGW=%LOCALAPPDATA%\Programs\llvm-mingw"
 set "B=%LLVM_MINGW%\bin\x86_64-w64-mingw32"
 if not exist third_party\igcl_api.h curl -sfL -o third_party\igcl_api.h https://raw.githubusercontent.com/intel/drivers.gpu.control-library/master/include/igcl_api.h || exit /b 1
+if not exist ui\dist\index.html (
+  pushd ui
+  call npm ci --no-fund --no-audit || exit /b 1
+  call npm run build || exit /b 1
+  popd
+)
 if not exist build mkdir build
 "%B%-windres.exe" --codepage=65001 -I res res\app.rc build\app.o || exit /b 1
 set "OBJ=build\app.o"
