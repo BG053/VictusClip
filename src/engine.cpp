@@ -26,6 +26,7 @@ const int AAC_DELAY = 0;                                    // medido com --sync
 const int NBUF = 4;
 
 // ---------- buffer circular em arquivo temporario (fica no cache do Windows; some ao fechar) ----------
+static void yieldGpu(ID3D11Device* d) { Com<IDXGIDevice> x; if (d && SUCCEEDED(d->QueryInterface(__uuidof(IDXGIDevice), x.vput()))) x->SetGPUThreadPriority(-7); }   // o jogo sempre primeiro
 struct Ring {
     HANDLE f = INVALID_HANDLE_VALUE; uint64_t cap = 0, head = 0;
     bool open(uint64_t c) {
@@ -114,7 +115,7 @@ struct Engine {
         HRESULT r = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                       nullptr, 0, D3D11_SDK_VERSION, dev.put(), nullptr, ctx.put());
         if (FAILED(r)) { logf("device da tela: %08lx", r); return false; }
-        Com<IDXGIDevice> dd; if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), dd.vput()))) dd->SetGPUThreadPriority(5);
+        Com<IDXGIDevice> dd; if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), dd.vput()))) dd->SetGPUThreadPriority(0);
         dev->QueryInterface(__uuidof(ID3D11VideoDevice), vdev.vput()); ctx->QueryInterface(__uuidof(ID3D11VideoContext), vctx.vput());
         if (!vdev || !vctx) return false;
         D3D11_TEXTURE2D_DESC t{}; t.Width = W; t.Height = H; t.MipLevels = t.ArraySize = 1; t.Format = DXGI_FORMAT_NV12; t.SampleDesc.Count = 1;
@@ -158,6 +159,7 @@ struct Engine {
         if (!found) { fail(L"Placa NVIDIA não encontrada."); return false; }
         HRESULT r = D3D11CreateDevice(a, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, ndev.put(), nullptr, nullptr);
         if (FAILED(r)) { fail(L"Não foi possível abrir a RTX."); return false; }
+        yieldGpu(ndev);
         nvdll = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         auto create = nvdll ? (NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*))GetProcAddress(nvdll, "NvEncodeAPICreateInstance") : nullptr;
         nv.version = NV_ENCODE_API_FUNCTION_LIST_VER;
@@ -167,7 +169,7 @@ struct Engine {
         NVENCSTATUS s = nv.nvEncOpenEncodeSessionEx(&op, &enc);
         if (s) { fail(fmtw(L"A RTX recusou abrir o codificador (erro %d).", s)); return false; }
         NV_ENC_PRESET_CONFIG pc{}; pc.version = NV_ENC_PRESET_CONFIG_VER; pc.presetCfg.version = NV_ENC_CONFIG_VER;
-        nv.nvEncGetEncodePresetConfigEx(enc, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY, &pc);
+        nv.nvEncGetEncodePresetConfigEx(enc, NV_ENC_CODEC_H264_GUID, cfg.fps > 60 ? NV_ENC_PRESET_P1_GUID : NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY, &pc);
         NV_ENC_CONFIG& c = pc.presetCfg;
         c.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID; c.gopLength = NVENC_INFINITE_GOPLENGTH; c.frameIntervalP = 1;   // sem quadros B
         auto& rc = c.rcParams; rc.rateControlMode = NV_ENC_PARAMS_RC_VBR; rc.averageBitRate = cfg.mbps * 1000000;
@@ -176,7 +178,7 @@ struct Engine {
         auto& h = c.encodeCodecConfig.h264Config; h.idrPeriod = NVENC_INFINITE_GOPLENGTH; h.repeatSPSPPS = 0; h.outputAUD = 0;
         auto& vui = h.h264VUIParameters; vui.videoSignalTypePresentFlag = 1; vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; vui.colourDescriptionPresentFlag = 1;
         vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709; vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-        NV_ENC_INITIALIZE_PARAMS ip{}; ip.version = NV_ENC_INITIALIZE_PARAMS_VER; ip.encodeGUID = NV_ENC_CODEC_H264_GUID; ip.presetGUID = NV_ENC_PRESET_P4_GUID;
+        NV_ENC_INITIALIZE_PARAMS ip{}; ip.version = NV_ENC_INITIALIZE_PARAMS_VER; ip.encodeGUID = NV_ENC_CODEC_H264_GUID; ip.presetGUID = cfg.fps > 60 ? NV_ENC_PRESET_P1_GUID : NV_ENC_PRESET_P2_GUID;
         ip.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY; ip.encodeWidth = ip.darWidth = W; ip.encodeHeight = ip.darHeight = H;
         ip.frameRateNum = cfg.fps; ip.frameRateDen = 1; ip.enablePTD = 1; ip.encodeConfig = &c;
         if ((s = nv.nvEncInitializeEncoder(enc, &ip))) { fail(fmtw(L"Falha ao iniciar o NVENC (erro %d).", s)); return false; }
@@ -256,27 +258,27 @@ struct Engine {
 
     // ---------------- thread de captura ----------------
     // 1 = quadro novo, 0 = nada mudou, -1 = captura perdida
-    int grab() {
-        if (held) { dup->ReleaseFrame(); held = false; }
-        DXGI_OUTDUPL_FRAME_INFO fi{}; Com<IDXGIResource> res;
-        HRESULT r = dup->AcquireNextFrame(0, &fi, res.put());
-        if (r == DXGI_ERROR_WAIT_TIMEOUT) return 0;
-        if (FAILED(r)) return -1;
-        held = true;
-        bool before = cur.visible; int px = cur.x, py = cur.y;
-        readCursor(fi);
-        bool moved = fi.PointerShapeBufferSize || before != cur.visible || (cur.visible && (px != cur.x || py != cur.y));
-        if (!fi.LastPresentTime.QuadPart && mapped) return moved;
+    // O quadro e' solto assim que foi copiado: enquanto esta' preso o Windows nao entrega outro, e metade do video sairia repetida.
+    void letGo() { if (held) { dup->ReleaseFrame(); held = false; } }
+    int grab() { int r = grabFrame(); letGo(); return r; }
+    int grabFrame() {
+        DXGI_OUTDUPL_FRAME_INFO fi{}; Com<IDXGIResource> res; bool moved = false; int64_t end = now100() + std::min(40000, 5000000 / cfg.fps);
+        for (;;) {                                           // so' o mouse andou: anota e continua esperando a imagem
+            int64_t left = end - now100(); HRESULT r = dup->AcquireNextFrame(left > 0 ? (UINT)((left + 9999) / 10000) : 0, &fi, res.put());
+            if (r == DXGI_ERROR_WAIT_TIMEOUT) return moved;
+            if (FAILED(r)) return -1;
+            held = true; bool before = cur.visible; int px = cur.x, py = cur.y; readCursor(fi);
+            moved |= fi.PointerShapeBufferSize || before != cur.visible || (cur.visible && (px != cur.x || py != cur.y));
+            if (fi.LastPresentTime.QuadPart || !mapped) break;
+            res.reset(); letGo(); if (left <= 0) return moved;
+        }
         Com<ID3D11Texture2D> tex; if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), tex.vput()))) return -1;
         D3D11_TEXTURE2D_DESC td; tex->GetDesc(&td);
         if (!initVp(td.Width, td.Height)) { logf("video processor falhou"); return -1; }
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id{}; id.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        Com<ID3D11VideoProcessorInputView> iv;
-        if (copyTex || FAILED(vdev->CreateVideoProcessorInputView(tex, vpe, &id, iv.put()))) {
-            if (!copyTex) { td.BindFlags = D3D11_BIND_RENDER_TARGET; td.MiscFlags = 0; td.CPUAccessFlags = 0; td.Usage = D3D11_USAGE_DEFAULT; if (FAILED(dev->CreateTexture2D(&td, nullptr, copyTex.put()))) return -1; }
-            ctx->CopyResource(copyTex, tex);
-            if (FAILED(vdev->CreateVideoProcessorInputView(copyTex, vpe, &id, iv.put()))) return -1;
-        }
+        if (!copyTex) { td.BindFlags = D3D11_BIND_RENDER_TARGET; td.MiscFlags = 0; td.CPUAccessFlags = 0; td.Usage = D3D11_USAGE_DEFAULT; if (FAILED(dev->CreateTexture2D(&td, nullptr, copyTex.put()))) return -1; }
+        ctx->CopyResource(copyTex, tex); ctx->Flush(); tex.reset(); res.reset(); letGo();   // copia e solta ja': com a imagem presa o jogo trava (medido: 265 -> 174 fps)
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id{}; id.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D; Com<ID3D11VideoProcessorInputView> iv;
+        if (FAILED(vdev->CreateVideoProcessorInputView(copyTex, vpe, &id, iv.put()))) return -1;
         D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = iv;
         unmap();
         if (FAILED(vctx->VideoProcessorBlt(vp, vout, 0, 1, &st))) return -1;
@@ -296,7 +298,7 @@ struct Engine {
     }
     void capture() {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        DWORD ti = 0; HANDLE mm = AvSetMmThreadCharacteristicsW(L"Capture", &ti);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);   // sem MMCSS: a captura nao passa na frente do jogo
         HANDLE tm = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         int64_t n = 0, lastKey = -1000000000, lastChange = 0, retryAt = 0, lastPts = -1; int slot = 0, last = -1; uint32_t idx = 0; bool dirty = false;
         while (!quit) {
@@ -335,7 +337,7 @@ struct Engine {
         }
         { std::lock_guard<std::mutex> l(qm); work.push_back({0, 0, true, 0}); } qcv.notify_all();
         if (g_syncTest) logf("cpu captura %.2f s", cpu());
-        dropCapture(); CloseHandle(tm); if (mm) AvRevertMmThreadCharacteristics(mm); CoUninitialize();
+        dropCapture(); CloseHandle(tm); CoUninitialize();
     }
 
     // ---------------- saida do NVENC ----------------

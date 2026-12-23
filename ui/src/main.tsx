@@ -137,7 +137,7 @@ function Sub({ page, s }: { page: Page; s: State }) {
       <Seg label="Qualidade (Mbps)" options={['12', '20', '35', '50', '80']} value={s.rateIdx} onPick={(i) => act('MBPS', i)} disabled={s.recording} />
       {s.monitors > 1 && <Seg label="Tela gravada" options={Array.from({ length: Math.min(4, s.monitors) }, (_, i) => `Tela ${i + 1}`)} value={s.monitor} onPick={(i) => act('MON', i)} disabled={s.recording} />}
       <Seg label="Quadros por segundo" options={['30', '60', '120', '144']} value={s.fpsIdx} onPick={(i) => act('FPS', i)} disabled={s.recording} />
-      {s.fpsIdx > 1 && <Note>Mais liso, porém pesa mais no processador. Prefira 50 ou 80 Mbps. O vídeo só parece mais liso em um player e uma tela que passem de 60 Hz.</Note>}
+      {s.fpsIdx > 1 && <Note>Tira mais fps do jogo e perde quadros quando ele está pesado. Para jogar, prefira 60.</Note>}
       <Keys s={s} />
       <Toggle label="Iniciar com o Windows" on={s.autostart} onClick={() => act('AUTO')} />
       <Toggle label="Indicadores na tela" sub="Microfone, clipe e gravação" on={!!s.dot} onClick={() => act('DOT')} />

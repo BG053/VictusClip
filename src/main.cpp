@@ -30,9 +30,9 @@ Config g_cfg;
 static const bool g_teste = wcsstr(GetCommandLineW(), L"--teste") != nullptr;         // segunda instancia isolada, para testar sem mexer na que esta' em uso
 static const bool g_visible = g_teste && wcsstr(GetCommandLineW(), L"--visivel");
 static const wchar_t *kClass = g_teste ? L"VictusClipTeste" : L"VictusClipMain", *kPanel = g_teste ? L"VictusClipTestePainel" : L"VictusClipPanel", *kRun = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP + 1, WM_CLIP, WM_RECDONE, WM_FAIL, WM_WARN, WM_CMD, WM_REFRESH, WM_DRVDONE, WM_STATS, WM_THUMBS, WM_AWAY, WM_WEB, WM_SLID };
+enum { WM_TRAY = WM_APP + 1, WM_CLIP, WM_RECDONE, WM_FAIL, WM_WARN, WM_CMD, WM_REFRESH, WM_DRVDONE, WM_STATS, WM_THUMBS, WM_AWAY, WM_WEB, WM_SLID, WM_TOASTPIC, WM_TOASTEND };
 enum { CMD_SAVE = 1, CMD_REC, CMD_REPLAY, CMD_PANEL, CMD_MIC, CMD_QUIT, CMD_FOLDER, CMD_OSD };
-enum { T_UI = 1, T_RETRY, T_COLOR, T_HOTKEY, T_DRIVER, T_TOAST, T_HEALTH, T_SAVE, T_IND, T_EXCL, T_SLIDE };
+enum { T_UI = 1, T_RETRY, T_COLOR, T_HOTKEY, T_DRIVER, T_HEALTH, T_SAVE, T_IND, T_EXCL, T_SLIDE };
 
 // ---------- utilidades ----------
 std::wstring fmtw(const wchar_t* f, ...) { wchar_t b[4096]; va_list a; va_start(a, f); _vsnwprintf(b, 4095, f, a); b[4095] = 0; va_end(a); return b; }
@@ -74,15 +74,23 @@ static void setAutostart(bool on) {
 }
 static std::wstring dur(int s) { return s < 60 ? fmtw(L"%d s", s) : s % 60 ? fmtw(L"%d min %d s", s / 60, s % 60) : fmtw(L"%d min", s / 60); }
 
-static std::wstring foregroundApp() {                        // nome da pasta do clipe: o jogo/programa em foco
-    HWND w = GetForegroundWindow(); wchar_t c[64] = {}; if (w) GetClassNameW(w, c, 64);
+static HWND g_lastFg;                                       // ultima janela em foco que nao e' do VictusClip
+static bool looksLikeGame(HWND w, const wchar_t* exe) {      // cobre a tela inteira ou vem de uma loja de jogos
+    std::wstring p = exe; for (auto& ch : p) ch = towlower(ch); for (auto* s : {L"\\steamapps\\common\\", L"\\epic games\\", L"\\riot games\\", L"\\ubisoft game launcher\\games\\", L"\\ea games\\", L"\\gog galaxy\\games\\", L"\\xboxgames\\", L"\\battle.net\\", L"\\roblox\\", L"\\.minecraft\\"}) if (p.find(s) != std::wstring::npos) return true;
+    RECT r; MONITORINFO m{}; m.cbSize = sizeof m; if (IsIconic(w) || !GetWindowRect(w, &r) || !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &m)) return false;
+    return !(GetWindowLongW(w, GWL_STYLE) & WS_CAPTION & ~WS_BORDER) && r.left <= m.rcMonitor.left && r.top <= m.rcMonitor.top && r.right >= m.rcMonitor.right && r.bottom >= m.rcMonitor.bottom;
+}
+static std::wstring foregroundApp() {                        // nome da pasta do clipe: o jogo em foco; fora de jogo, Area de Trabalho
+    HWND w = GetForegroundWindow(); wchar_t c[64] = {}; if (w) GetClassNameW(w, c, 64); if (w && !wcsncmp(c, L"VictusClip", 10) && IsWindow(g_lastFg)) { w = g_lastFg; GetClassNameW(w, c, 64); }
     if (!w || !wcscmp(c, L"Progman") || !wcscmp(c, L"WorkerW") || !wcscmp(c, L"Shell_TrayWnd") || !wcsncmp(c, L"VictusClip", 10)) return L"Área de Trabalho";
     DWORD pid = 0; GetWindowThreadProcessId(w, &pid); HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid); wchar_t p[MAX_PATH] = {}; DWORD n = MAX_PATH;
     if (h) { QueryFullProcessImageNameW(h, 0, p, &n); CloseHandle(h); }
+    if (!*p || !looksLikeGame(w, p)) return L"Área de Trabalho";
     std::wstring r; DWORD z, len = *p ? GetFileVersionInfoSizeW(p, &z) : 0;
     if (len) { std::vector<BYTE> b(len); struct { WORD l, c; }* t; UINT k; wchar_t* s;
         if (GetFileVersionInfoW(p, 0, len, b.data()) && VerQueryValueW(b.data(), L"\\VarFileInfo\\Translation", (void**)&t, &k) && k >= 4 && VerQueryValueW(b.data(), fmtw(L"\\StringFileInfo\\%04x%04x\\FileDescription", t->l, t->c).c_str(), (void**)&s, &k) && k > 1) r = s; }
     if (r.empty()) { r = p; r = r.substr(r.find_last_of(L'\\') + 1); if (r.size() > 4) r.resize(r.size() - 4); }
+    if (r == L"cs2") r = L"Counter-Strike 2";
     for (auto& ch : r) if (ch < 32 || wcschr(L"\\/:*?\"<>|", ch)) ch = L' ';
     if (r.size() > 60) r.resize(60);
     while (!r.empty() && (r.back() == L' ' || r.back() == L'.')) r.pop_back();
@@ -144,11 +152,60 @@ static void layered(HWND w, Bitmap& bm, int x, int y) {
 }
 static HWND overlay() { HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"VictusClipOverlay", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr); if (!g_visible) SetWindowDisplayAffinity(w, WDA_EXCLUDEFROMCAPTURE); return w; }
 static RECT activeMonitor() { MONITORINFO mi{}; mi.cbSize = sizeof mi; HWND f = GetForegroundWindow(); GetMonitorInfoW(MonitorFromWindow(f ? f : g_main, MONITOR_DEFAULTTOPRIMARY), &mi); return mi.rcMonitor; }
-static void toast(const std::wstring& a, const std::wstring& b, Color c) {
-    float k = GetDpiForSystem() / 96.f; int W = (int)(320 * k), H = (int)(64 * k); Bitmap bm(W, H, PixelFormat32bppPARGB); { Graphics g(&bm); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit); g.ScaleTransform(k, k);
-      fillR(g, RectF(0, 0, 320, 64), 10, Color(244, 0x16, 0x18, 0x1D)); fillR(g, RectF(16, 27, 10, 10), 5, c); Font f1(L"Segoe UI Semibold", 13.5f, FontStyleRegular, UnitPixel), f2(L"Segoe UI", 12, FontStyleRegular, UnitPixel); SolidBrush t(Txt), m(Muted);
-      StringFormat sf(StringFormatFlagsNoWrap); sf.SetTrimming(StringTrimmingEllipsisCharacter); g.DrawString(a.c_str(), -1, &f1, RectF(38, 13, 270, 20), &sf, &t); g.DrawString(b.c_str(), -1, &f2, RectF(38, 33, 270, 18), &sf, &m); }
-    if (!g_toast) g_toast = overlay(); RECT r = activeMonitor(); layered(g_toast, bm, r.right - W - (int)(20 * k), r.top + (int)(20 * k)); ShowWindow(g_toast, SW_SHOWNOACTIVATE); SetTimer(g_main, T_TOAST, 2600, nullptr);
+// ---- aviso em vidro ----
+// Desenhado aqui, sem WebView2: aparece durante o jogo e nao pode pesar.
+struct Toast { std::wstring a, b, path; Color c; int icon = 0; std::vector<uint32_t> back; int w = 0, h = 0, x = 0, y = 0; float k = 1; };
+static Toast g_t; static std::mutex g_tm; static HBITMAP g_tbmp; static std::atomic<unsigned> g_tgen{0};   // g_tbmp e' trocado com g_tm preso
+static const float TW = 364, TH = 80, TM = 18;               // corpo e margem da sombra
+static void toastBackdrop(Toast& t) {                        // o que esta' atras do cartao, desfocado
+    int n = t.w * t.h; t.back.assign(n, 0xFF202422); BITMAPINFO bi{}; bi.bmiHeader = {sizeof(BITMAPINFOHEADER), t.w, -t.h, 1, 32, BI_RGB}; void* px; HDC s = GetDC(nullptr), m = CreateCompatibleDC(s); HBITMAP b = CreateDIBSection(s, &bi, DIB_RGB_COLORS, &px, nullptr, 0);
+    if (b) { auto o = SelectObject(m, b); if (BitBlt(m, 0, 0, t.w, t.h, s, t.x, t.y, SRCCOPY)) { GdiFlush(); memcpy(t.back.data(), px, n * 4); } SelectObject(m, o); DeleteObject(b); } DeleteDC(m); ReleaseDC(nullptr, s);
+    int r = std::max(1, (int)(5 * t.k)); std::vector<uint32_t> tmp(n);
+    for (int pass = 0; pass < 4; pass++) { bool hz = !(pass & 1); int L = hz ? t.w : t.h, C = hz ? t.h : t.w, st = hz ? 1 : t.w, cs = hz ? t.w : 1; for (int c = 0; c < C; c++) { int sr = 0, sg = 0, sb = 0; auto at = [&](int i) { return t.back[c * cs + std::max(0, std::min(L - 1, i)) * st]; }; for (int i = -r; i <= r; i++) { uint32_t p = at(i); sr += p >> 16 & 255; sg += p >> 8 & 255; sb += p & 255; }
+        for (int i = 0; i < L; i++) { int d = 2 * r + 1; tmp[c * cs + i * st] = (sr / d) << 16 | (sg / d) << 8 | sb / d; uint32_t in = at(i + r + 1), ou = at(i - r); sr += (int)(in >> 16 & 255) - (int)(ou >> 16 & 255); sg += (int)(in >> 8 & 255) - (int)(ou >> 8 & 255); sb += (int)(in & 255) - (int)(ou & 255); } } t.back.swap(tmp); }
+}
+static HBITMAP toastDraw(const Toast& t, Bitmap* pic) {
+    float k = t.k, R = 26 * k, hw = TW * k / 2, hh = TH * k / 2, cx = t.w / 2.f, cy = t.h / 2.f, rim = 15 * k; Bitmap bm(t.w, t.h, PixelFormat32bppPARGB); BitmapData d; Rect all(0, 0, t.w, t.h);
+    auto sdf = [&](float x, float y) { float qx = fabsf(x) - hw + R, qy = fabsf(y) - hh + R, ax = std::max(qx, 0.f), ay = std::max(qy, 0.f); return sqrtf(ax * ax + ay * ay) + std::min(std::max(qx, qy), 0.f) - R; };
+    if (bm.LockBits(&all, ImageLockModeWrite, PixelFormat32bppPARGB, &d) == Ok) {
+        for (int y = 0; y < t.h; y++) { auto* o = (uint32_t*)((BYTE*)d.Scan0 + y * d.Stride); for (int x = 0; x < t.w; x++) {
+            float px = x + .5f - cx, py = y + .5f - cy, s = sdf(px, py), in = std::max(0.f, std::min(1.f, .5f - s)), sh = std::max(0.f, 1 - std::max(0.f, sdf(px, py - 4 * k)) / (13 * k)); sh = sh * sh * .38f;
+            float r = 0, g = 0, b = 0; if (in > 0) {
+                float nx = sdf(px + 1, py) - sdf(px - 1, py), ny = sdf(px, py + 1) - sdf(px, py - 1), l = sqrtf(nx * nx + ny * ny); if (l > 0) { nx /= l; ny /= l; } float e = std::max(0.f, 1 + s / rim), bend = e * e * e * 16 * k;   // a borda puxa a imagem para dentro, como lente
+                int bx = std::max(0, std::min(t.w - 1, (int)(x - nx * bend))), by = std::max(0, std::min(t.h - 1, (int)(y - ny * bend))); uint32_t p = t.back[by * t.w + bx]; float tint = .70f - .22f * e * e;
+                r = (p >> 16 & 255) * (1 - tint) + 14 * tint; g = (p >> 8 & 255) * (1 - tint) + 18 * tint; b = (p & 255) * (1 - tint) + 17 * tint;
+                float gx = (px + hw - 44 * k) / (120 * k), gy = py / (70 * k), glow = std::max(0.f, 1 - gx * gx - gy * gy) * .20f; r += t.c.GetR() * glow; g += t.c.GetG() * glow; b += t.c.GetB() * glow;
+                float line = std::max(0.f, 1 - fabsf(s + 1.1f * k) / (1.3f * k)), lit = -(nx * .55f + ny * .83f), spec = line * (.16f + .62f * std::max(0.f, lit) + .30f * std::max(0.f, -lit)) + std::max(0.f, lit) * e * e * .10f; r += 255 * spec; g += 255 * spec; b += 255 * spec; }
+            float a = in + sh * (1 - in); auto q = [&](float v) { return (uint32_t)(std::min(255.f, v) * in + .5f); }; uint32_t A = (uint32_t)(a * 255 + .5f); o[x] = A << 24 | std::min(A, q(r)) << 16 | std::min(A, q(g)) << 8 | std::min(A, q(b)); } }
+        bm.UnlockBits(&d); }
+    { Graphics g(&bm); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintAntiAlias); g.SetInterpolationMode(InterpolationModeHighQualityBicubic); g.SetPixelOffsetMode(PixelOffsetModeHalf); g.TranslateTransform(TM * k, TM * k); g.ScaleTransform(k, k); float tx = 74;
+      static const wchar_t* fam = [] { FontFamily f(L"Segoe Fluent Icons"); return f.IsAvailable() ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets"; }(); StringFormat mid; mid.SetAlignment(StringAlignmentCenter); mid.SetLineAlignment(StringAlignmentCenter); wchar_t ic[2] = {(wchar_t)t.icon, 0};
+      if (pic) { RectF r(12, 12, 90, 56); GraphicsPath p; rr(p, r, 15); float iw = (float)pic->GetWidth(), ih = (float)pic->GetHeight(), z = std::max(r.Width / iw, r.Height / ih); TextureBrush br(pic, WrapModeClamp); br.TranslateTransform(r.X + (r.Width - iw * z) / 2, r.Y + (r.Height - ih * z) / 2); br.ScaleTransform(z, z); g.FillPath(&br, &p); Pen e(Color(90, 255, 255, 255), 1); g.DrawPath(&e, &p);
+        fillR(g, RectF(82, 48, 26, 26), 13, Color(255, 14, 18, 17)); fillR(g, RectF(84, 50, 22, 22), 11, t.c); Font f(fam, 12, FontStyleRegular, UnitPixel); SolidBrush b(Bg); g.DrawString(ic, -1, &f, RectF(84, 50, 22, 23), &mid, &b); tx = 120; }
+      else { fillR(g, RectF(16, 18, 44, 44), 22, Color(56, t.c.GetR(), t.c.GetG(), t.c.GetB())); Font f(fam, 20, FontStyleRegular, UnitPixel); SolidBrush b(t.c); g.DrawString(ic, -1, &f, RectF(16, 18, 44, 45), &mid, &b); }
+      Font f1(L"Segoe UI Semibold", 15.5f, FontStyleRegular, UnitPixel), f2(L"Segoe UI", 13, FontStyleRegular, UnitPixel); SolidBrush w(Color(255, 250, 251, 250)), m(Color(255, 208, 214, 210)); StringFormat sf(StringFormatFlagsNoWrap); sf.SetTrimming(StringTrimmingEllipsisCharacter);
+      g.DrawString(t.a.c_str(), -1, &f1, RectF(tx, 19, TW - tx - 16, 22), &sf, &w); g.DrawString(t.b.c_str(), -1, &f2, RectF(tx, 41, TW - tx - 16, 20), &sf, &m); }
+    HBITMAP h = nullptr; bm.GetHBITMAP(Color(0, 0, 0, 0), &h); return h;
+}
+static void toastSet(HBITMAP h) { std::lock_guard<std::mutex> l(g_tm); if (g_tbmp) DeleteObject(g_tbmp); g_tbmp = h; }
+static void toastRun(HWND w, int x, int y, int W, int H, float k, unsigned gen) {   // entra com leve balanco, espera e sai
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a); BOOL anim = TRUE; SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0); const double in = 620, hold = 3400, out = 340; HDC s = GetDC(nullptr), m = CreateCompatibleDC(s);
+    while (gen == g_tgen) { QueryPerformanceCounter(&b); double t = (b.QuadPart - a.QuadPart) * 1000. / f.QuadPart, dx = 0, al = 1; bool rest = false;
+        if (t < in) { double u = t / in; al = std::min(1.0, u * 2.6); dx = anim ? exp(-6.5 * u) * cos(7 * u) * 90 * (1 - u) : 0; } else if (t < hold) rest = true; else if (t < hold + out) { double u = (t - hold) / out; al = 1 - u; dx = anim ? u * u * 70 : 0; } else break;
+        { std::lock_guard<std::mutex> l(g_tm); if (gen != g_tgen || !g_tbmp) break; auto o = SelectObject(m, g_tbmp); SIZE z{W, H}; POINT p{x + (int)lround(dx * k), y}, q{0, 0}; BLENDFUNCTION bf{AC_SRC_OVER, 0, (BYTE)(al * 255), AC_SRC_ALPHA}; UpdateLayeredWindow(w, s, &p, &z, m, &q, 0, &bf, ULW_ALPHA); SelectObject(m, o); }
+        if (rest) Sleep(60); else if (FAILED(DwmFlush())) Sleep(7); }
+    DeleteDC(m); ReleaseDC(nullptr, s); if (gen == g_tgen) PostMessageW(g_main, WM_TOASTEND, gen, 0);
+}
+static void toast(const std::wstring& a, const std::wstring& b, Color c, int icon = 0, const std::wstring& path = L"") {
+    unsigned gen = ++g_tgen; Toast t; t.a = a; t.b = b; t.c = c; t.path = path; t.icon = icon ? icon : c.GetValue() == Amber.GetValue() || c.GetValue() == Red.GetValue() ? 0xE7BA : 0xE73E; float k = t.k = GetDpiForSystem() / 96.f; t.w = (int)((TW + 2 * TM) * k); t.h = (int)((TH + 2 * TM) * k);
+    RECT r = activeMonitor(); int top = g_cfg.osd && g_cfg.osdPos == 2 ? (int)(26 * k) : 0; t.x = r.right - t.w - (int)(4 * k); t.y = r.top + top + (int)(4 * k); toastBackdrop(t); toastSet(toastDraw(t, nullptr)); g_t = t;
+    if (!g_toast) g_toast = overlay(); HWND w = g_toast; ShowWindow(w, SW_SHOWNOACTIVATE); SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); std::thread(toastRun, w, t.x, t.y, t.w, t.h, k, gen).detach();
+    if (!path.empty()) std::thread([gen, path] {              // a miniatura chega um instante depois e entra no cartao
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); IShellItemImageFactory* f; HBITMAP h = nullptr; if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_IShellItemImageFactory, (void**)&f))) { if (FAILED(f->GetImage({270, 168}, (SIIGBF)(SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY), &h))) h = nullptr; f->Release(); }
+        CoUninitialize(); if (h && !PostMessageW(g_main, WM_TOASTPIC, gen, (LPARAM)h)) DeleteObject(h); }).detach();
+}
+static std::wstring clipLine(const std::wstring& path, int sec) {   // "Counter-Strike 2 · 2 min 30 s"
+    size_t e = path.find_last_of(L'\\'), s = e == std::wstring::npos || !e ? e : path.find_last_of(L'\\', e - 1); std::wstring app = s == std::wstring::npos ? L"" : path.substr(s + 1, e - s - 1); return sec > 0 ? app + L" · " + dur(sec) : app;
 }
 // Microfone (cima), clipe (meio) e gravacao (baixo): cada um so' aparece enquanto esta' ativo.
 static void indicators() {
@@ -166,7 +223,7 @@ static void indicators() {
 }
 static std::wstring g_exclusive;                              // ultimo jogo visto em tela cheia exclusiva (nenhuma janela aparece por cima dele)
 static void checkExclusive() { QUERY_USER_NOTIFICATION_STATE q; if (FAILED(SHQueryUserNotificationState(&q))) return; if (q == QUNS_RUNNING_D3D_FULL_SCREEN) { std::wstring a = foregroundApp(); if (a != g_exclusive) logf("tela cheia exclusiva: %ls", a.c_str()); g_exclusive = a; } else if (!g_exclusive.empty() && q == QUNS_BUSY && foregroundApp() == g_exclusive) g_exclusive.clear(); }
-static void CALLBACK onForeground(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) { if (g_main) SetTimer(g_main, T_EXCL, 2500, nullptr); if (g_dot) SetTimer(g_main, T_IND, 400, nullptr); }   // jogo abriu por cima: volta para a frente
+static void CALLBACK onForeground(HWINEVENTHOOK, DWORD, HWND h, LONG, LONG, DWORD, DWORD) { DWORD pid = 0; GetWindowThreadProcessId(h, &pid); if (h && pid != GetCurrentProcessId()) g_lastFg = h; if (g_main) SetTimer(g_main, T_EXCL, 2500, nullptr); if (g_dot) SetTimer(g_main, T_IND, 400, nullptr); }   // jogo abriu por cima: volta para a frente
 
 // ---------- estatisticas sobre o jogo: barra fina no padrao da Steam ----------
 static Color mix(Color a, Color b, float k) { return Color(255, (BYTE)(a.GetR() + (b.GetR() - a.GetR()) * k), (BYTE)(a.GetG() + (b.GetG() - a.GetG()) * k), (BYTE)(a.GetB() + (b.GetB() - a.GetB()) * k)); }
@@ -220,8 +277,9 @@ static void hotkeys(bool on) {                               // o que estiver oc
 static void showPanel(bool toggle); static void closePanel(); static void dropPanel();
 static void openFolder() { if (!g_lastClip.empty() && GetFileAttributesW(g_lastClip.c_str()) != INVALID_FILE_ATTRIBUTES) { ShellExecuteW(nullptr, nullptr, L"explorer.exe", (L"/select,\"" + g_lastClip + L"\"").c_str(), nullptr, SW_SHOWNORMAL); return; } SHCreateDirectoryExW(nullptr, g_cfg.folder.c_str(), nullptr); ShellExecuteW(nullptr, L"open", g_cfg.folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
 static void webSend(const std::wstring& j);
-static void saveClip() { if (!g_cfg.replayOn) { toast(L"O replay está desligado", L"Ligue com " + keyName(g_cfg.hk[2]), Amber); return; } if (!engineSaveClip(newFile(L".Clipe"))) webSend(L"{\"clip\":false}"), toast(L"Ainda não há nada para salvar", L"Aguarde alguns segundos e tente de novo", Amber); }
-static void toggleRecord() {
+static int g_clipSec, g_recSec;                              // duracao mostrada no aviso
+static void saveClip() { { auto s = engineStats(); g_clipSec = (int)std::min(s.bufferedSec, (double)g_cfg.replaySec); } if (!g_cfg.replayOn) { toast(L"O replay está desligado", L"Ligue com " + keyName(g_cfg.hk[2]), Amber); return; } if (!engineSaveClip(newFile(L".Clipe"))) webSend(L"{\"clip\":false}"), toast(L"Ainda não há nada para salvar", L"Aguarde alguns segundos e tente de novo", Amber); }
+static void toggleRecord() { { auto s = engineStats(); if (s.recording) g_recSec = (int)s.recordSec; }
     if (g_drv.installing) return;
     if (engineStats().recording) { g_recWanted = false; bool keep = g_cfg.replayOn; later([keep] { engineRecordStop(); if (!keep) engineStop(); PostMessageW(g_main, WM_REFRESH, 0, 0); }); return; }
     if (g_recWanted) return; g_recWanted = true; std::wstring p = newFile(L""); Config c = g_cfg;
@@ -229,12 +287,12 @@ static void toggleRecord() {
 }
 static void toggleReplay() {
     if (engineStats().recording) { toast(L"Pare a gravação primeiro", L"O replay muda depois que ela terminar", Amber); return; }
-    g_cfg.replayOn = !g_cfg.replayOn; g_cfg.save(); g_retries = 0; syncEngine(); toast(g_cfg.replayOn ? L"Replay ligado" : L"Replay desligado", g_cfg.replayOn ? L"Guardando os últimos " + dur(g_cfg.replaySec) : L"Nada está sendo guardado", g_cfg.replayOn ? Cyan : Muted);
+    g_cfg.replayOn = !g_cfg.replayOn; g_cfg.save(); g_retries = 0; syncEngine(); toast(g_cfg.replayOn ? L"Replay ligado" : L"Replay desligado", g_cfg.replayOn ? L"Guardando os últimos " + dur(g_cfg.replaySec) : L"Nada está sendo guardado", g_cfg.replayOn ? Cyan : Muted, 0xE777);
 }
 static void setAudio() { g_cfg.save(); engineSetAudio(g_cfg); indicators(); refresh(); }
 static void command(int c) {
     switch (c) { case CMD_SAVE: saveClip(); break; case CMD_REC: toggleRecord(); break; case CMD_REPLAY: toggleReplay(); break; case CMD_PANEL: showPanel(true); break; case CMD_FOLDER: openFolder(); break;
-        case CMD_MIC: g_cfg.mic = !g_cfg.mic; setAudio(); toast(g_cfg.mic ? L"Microfone ligado" : L"Microfone desligado", g_cfg.mic ? L"Sua voz entra nos clipes" : L"Sua voz não é gravada", g_cfg.mic ? Good : Muted); break;
+        case CMD_MIC: g_cfg.mic = !g_cfg.mic; setAudio(); toast(g_cfg.mic ? L"Microfone ligado" : L"Microfone desligado", g_cfg.mic ? L"Sua voz entra nos clipes" : L"Sua voz não é gravada", g_cfg.mic ? Cyan : Muted, g_cfg.mic ? 0xE720 : 0xF781); break;
         case CMD_OSD: g_cfg.osd = !g_cfg.osd; g_cfg.save(); osdSync(); refresh(); break;
         case CMD_QUIT: if (!g_drv.installing) DestroyWindow(g_main); break; }
 }
@@ -512,11 +570,13 @@ static LRESULT CALLBACK mainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (lp == WM_RBUTTONUP) { HMENU h = CreatePopupMenu(); auto s = engineStats(); auto add = [&](int id, std::wstring t, int k, UINT f = 0) { if (k >= 0 && g_cfg.hk[k]) t += L"\t" + keyName(g_cfg.hk[k]); AppendMenuW(h, MF_STRING | f, id, t.c_str()); };
             add(CMD_SAVE, L"Salvar clipe", 0, g_cfg.replayOn ? 0 : MF_GRAYED); add(CMD_REC, s.recording ? L"Parar gravação" : L"Gravar", 1); add(CMD_REPLAY, L"Replay instantâneo", 2, g_cfg.replayOn ? MF_CHECKED : 0); add(CMD_MIC, L"Microfone", 4, g_cfg.mic ? MF_CHECKED : 0); add(CMD_OSD, L"Estatísticas na tela", 5, g_cfg.osd ? MF_CHECKED : 0); AppendMenuW(h, MF_SEPARATOR, 0, nullptr); add(CMD_PANEL, L"Abrir painel", 3); add(CMD_FOLDER, L"Abrir pasta dos clipes", -1); AppendMenuW(h, MF_SEPARATOR, 0, nullptr); add(CMD_QUIT, L"Sair", -1, g_drv.installing ? MF_GRAYED : 0);
             POINT p; GetCursorPos(&p); SetForegroundWindow(w); TrackPopupMenu(h, TPM_RIGHTBUTTON, p.x, p.y, 0, w, nullptr); PostMessageW(w, WM_NULL, 0, 0); DestroyMenu(h); } return 0;
-    case WM_CLIP: { auto* p = (std::wstring*)lp; webSend(wp ? L"{\"clip\":true}" : L"{\"clip\":false}"); if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Clipe salvo", p->substr(p->find_last_of(L'\\') + 1), Good); } else toast(L"O clipe não foi salvo", L"Confira o espaço livre no disco", Red); delete p; refresh(); return 0; }
-    case WM_RECDONE: { auto* p = (std::wstring*)lp; if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Gravação salva", p->substr(p->find_last_of(L'\\') + 1), Good); } else toast(L"A gravação teve erro de escrita", L"Confira o espaço livre no disco", Red); delete p; g_recWanted = false; tray(NIM_MODIFY); indicators(); refresh(); return 0; }
+    case WM_TOASTPIC: { if ((unsigned)wp == g_tgen) { std::unique_ptr<Bitmap> p(Bitmap::FromHBITMAP((HBITMAP)lp, nullptr)); if (p && p->GetLastStatus() == Ok) toastSet(toastDraw(g_t, p.get())); } DeleteObject((HBITMAP)lp); return 0; }
+    case WM_TOASTEND: if ((unsigned)wp == g_tgen && g_toast) { DestroyWindow(g_toast); g_toast = nullptr; toastSet(nullptr); } return 0;
+    case WM_CLIP: { auto* p = (std::wstring*)lp; webSend(wp ? L"{\"clip\":true}" : L"{\"clip\":false}"); if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Clipe salvo", clipLine(*p, g_clipSec), Cyan, 0xE73E, *p); } else toast(L"O clipe não foi salvo", L"Confira o espaço livre no disco", Red); delete p; refresh(); return 0; }
+    case WM_RECDONE: { auto* p = (std::wstring*)lp; if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Gravação salva", clipLine(*p, g_recSec), Cyan, 0xE73E, *p); } else toast(L"A gravação teve erro de escrita", L"Confira o espaço livre no disco", Red); delete p; g_recWanted = false; tray(NIM_MODIFY); indicators(); refresh(); return 0; }
     case WM_FAIL: { auto* p = (std::wstring*)lp; g_status = *p; delete p; later([] { engineStop(); PostMessageW(g_main, WM_REFRESH, 0, 0); }); g_recWanted = false; if (g_retries++ < 6) SetTimer(w, T_RETRY, 5000, nullptr); else toast(L"A captura parou", g_status, Red); return 0; }   // driver reiniciou, etc.: tenta religar
     case WM_WARN: { auto* p = (std::wstring*)lp; toast(L"Aviso", *p, Amber); delete p; return 0; }
-    case WM_REFRESH: { delete (std::wstring*)lp; if (wp == 1) { toast(L"Gravando", keyName(g_cfg.hk[1]) + L" para parar", Red); } if (wp == 2) { g_recWanted = false; toast(L"Não foi possível gravar", g_status.empty() ? L"Confira a pasta dos clipes" : g_status, Red); } auto s = engineStats(); if (s.running) SetTimer(w, T_HEALTH, 20000, nullptr); tray(NIM_MODIFY); indicators(); refresh(); return 0; }
+    case WM_REFRESH: { delete (std::wstring*)lp; if (wp == 1) { toast(L"Gravando", g_cfg.hk[1] ? keyName(g_cfg.hk[1]) + L" para parar" : L"Pare pelo painel", Red, 0xE7C8); } if (wp == 2) { g_recWanted = false; toast(L"Não foi possível gravar", g_status.empty() ? L"Confira a pasta dos clipes" : g_status, Red); } auto s = engineStats(); if (s.running) SetTimer(w, T_HEALTH, 20000, nullptr); tray(NIM_MODIFY); indicators(); refresh(); return 0; }
     case WM_DRVDONE:
         if (wp <= 1) { auto* d = (DriverInfo*)lp; g_drv.checking = false; g_drv.installed = installedDriver(); if (d->ok) { g_drv.latest = *d; if (!wp && compareVersion(g_drv.installed, d->version) < 0) tray(NIM_MODIFY, L"Driver NVIDIA novo", (L"Versão " + d->version + L" disponível. Abra o painel na aba Driver.").c_str()); } else if (wp) g_drv.msg = d->unknownGpu ? L"Sua placa não está na lista de drivers da NVIDIA." : L"Não consegui falar com a NVIDIA. Verifique a internet."; delete d; }
         else if (wp == 10) { g_drv.installing = true; g_pausedForDriver = true; engineStop(); tray(NIM_MODIFY); }          // solta a RTX antes de trocar o driver
@@ -524,7 +584,7 @@ static LRESULT CALLBACK mainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         refresh(); return 0;
     case WM_TIMER:
         if (wp == T_HOTKEY) { if (g_capture < 0) hotkeys(true); } else if (wp == T_DRIVER) { SetTimer(w, T_DRIVER, 24 * 3600 * 1000, nullptr); if (g_cfg.driverCheck) checkDriver(false); } else KillTimer(w, wp);
-        if (wp == T_TOAST && g_toast) { DestroyWindow(g_toast); g_toast = nullptr; } if (wp == T_RETRY && !engineRunning()) syncEngine(); if (wp == T_HEALTH && engineRunning()) { g_retries = 0; g_status.clear(); refresh(); }
+        if (wp == T_RETRY && !engineRunning()) syncEngine(); if (wp == T_HEALTH && engineRunning()) { g_retries = 0; g_status.clear(); refresh(); }
         if (wp == T_EXCL) checkExclusive();
         if (wp == T_IND) indicators();
         if (wp == T_SAVE) g_cfg.save();
@@ -544,6 +604,11 @@ static int testMode(int sec, std::wstring dir) {             // teste sem interf
     logf("teste: %llu quadros, %llu atrasados, buffer %.1f s / %.1f MB, CPU %.2f s em %d s", (unsigned long long)s.frames, (unsigned long long)s.late, s.bufferedSec, s.bufferMB, t(k1) + t(u1), sec + 1); return bad || left ? 4 : 0;
 }
 
+static void useSmallCores() {                               // em processador hibrido, deixa os nucleos rapidos inteiros para o jogo
+    ULONG n = 0; GetSystemCpuSetInformation(nullptr, 0, &n, GetCurrentProcess(), 0); std::vector<BYTE> b(n); if (!n || !GetSystemCpuSetInformation((PSYSTEM_CPU_SET_INFORMATION)b.data(), n, &n, GetCurrentProcess(), 0)) return;
+    BYTE lo = 255, hi = 0; std::vector<ULONG> ids; for (int pass = 0; pass < 2; pass++) for (ULONG i = 0; i < n;) { auto* c = (PSYSTEM_CPU_SET_INFORMATION)(b.data() + i); BYTE e = c->CpuSet.EfficiencyClass; if (!pass) { lo = std::min(lo, e); hi = std::max(hi, e); } else if (e == lo) ids.push_back(c->CpuSet.Id); i += c->Size; }
+    if (lo < hi && ids.size() >= 4) SetProcessDefaultCpuSets(GetCurrentProcess(), ids.data(), (ULONG)ids.size());
+}
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     setlocale(LC_CTYPE, ".UTF8");
     g_inst = hi; int n; LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &n); auto has = [&](const wchar_t* s) { for (int i = 1; i < n; i++) if (!wcscmp(av[i], s)) return i; return 0; };
@@ -554,6 +619,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int) {
     g_cfg.load(); g_syncTest = has(L"--sync"); if (int i = has(L"--test")) return i + 2 < n ? testMode(_wtoi(av[i + 1]), av[i + 2]) : 1;
     if (has(L"--driver-info")) { auto d = queryLatestDriver(g_cfg.driverStudio); logf("driver instalado %ls, disponivel %ls (%ls) %ls", installedDriver().c_str(), d.version.c_str(), d.size.c_str(), d.url.c_str()); return !d.ok; }
     if (has(L"--driver-download")) { std::wstring err; std::atomic<bool> no{false}; auto p = downloadDriver(queryLatestDriver(false), [](double) {}, no, err); logf("download: %ls %ls", p.c_str(), err.c_str()); return p.empty(); }
+    useSmallCores();
     HANDLE mx = CreateMutexW(nullptr, TRUE, g_teste ? L"VictusClip.Teste" : L"VictusClip.Instancia"); if (!mx || GetLastError() == ERROR_ALREADY_EXISTS) { HWND o = FindWindowW(kClass, nullptr); if (o) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(o, WM_CMD, has(L"--salvar") ? CMD_SAVE : has(L"--gravar") ? CMD_REC : has(L"--fps") ? CMD_OSD : has(L"--sair") ? CMD_QUIT : CMD_PANEL, 0); } return 0; }
     if (has(L"--sair") || has(L"--salvar") || has(L"--gravar") || has(L"--fps")) return 0;
     PROCESS_POWER_THROTTLING_STATE ps{}; ps.Version = 1; ps.ControlMask = 1 | 4; ps.StateMask = 0; SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &ps, sizeof ps);   // sem EcoQoS: senao o Windows atrasa a captura em segundo plano

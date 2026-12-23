@@ -33,14 +33,15 @@ Alguns coincidem com os do NVIDIA App. Com ele aberto, esses ficam ocupados; o V
 
 - **Áudio:** volume separado do microfone e do computador nos clipes, de 0 a 200%.
 - **Indicadores:** ícones de microfone, clipe e gravação no canto da tela que você escolher.
-- **Captura:** clipes de 30 s a 10 min e gravação sem limite, em MP4 (H.264 e AAC), de 30 a 144 quadros/s. Se o PC desligar no meio, o que já foi gravado continua legível.
+- **Avisos:** cartão de vidro com a miniatura, o jogo e a duração ao salvar. Desenhado pelo próprio app, sem abrir o painel.
+- **Captura:** clipes de 30 s a 10 min e gravação sem limite, em MP4 (H.264 e AAC), de 30 a 144 quadros/s. Se o PC desligar no meio, o que já foi gravado continua legível. Cada jogo tem sua pasta; o resto vai para "Área de Trabalho".
 - **Tela:** saturação de 0 a 200% no hardware de vídeo. Não altera a cor dos clipes.
 - **Estatísticas:** FPS (atual, 1% pior e 1% melhor), CPU (uso, núcleos, clock, temperatura), GPU, VRAM e RAM por cima do jogo. Usa os eventos do Windows, sem injetar nada no jogo. O Windows exige uma permissão, dada uma vez pelo instalador ou pelo painel. Não aparece sobre jogos em tela cheia exclusiva; use "tela cheia em janela" nas opções do jogo.
 - **Driver:** consulta o site da NVIDIA, baixa, confere a assinatura digital e instala. Opções de instalação limpa e de instalar só o driver, sem o NVIDIA App.
 
 ## Consumo medido
 
-Victus 15 (i5-13420H, RTX 3050 6GB), 1080p60 com replay ligado, na área de trabalho, com o painel fechado e as estatísticas desligadas: cerca de 1,2% da CPU e 40 MB de RAM em uso no processo. O painel só ocupa memória enquanto está aberto (cerca de 230 MB); fechado, volta a zero. A 144 quadros/s o uso de CPU sobe para cerca de 2%. O replay fica em um arquivo temporário, que o Windows mantém em cache e que some ao fechar o app.
+Victus 15 (i5-13420H, RTX 3050 6GB), 1080p60 com replay ligado, na área de trabalho, com o painel fechado e as estatísticas desligadas: cerca de 1,2% da CPU e 40 MB de RAM em uso no processo. O painel só ocupa memória enquanto está aberto (cerca de 230 MB); fechado, volta a zero. Em um teste que imita um jogo pesado, gravar custou cerca de 3% dos fps a 60 quadros/s e cerca de 4,5% a 144. Para jogar, prefira 60. O replay fica em um arquivo temporário, que o Windows mantém em cache e que some ao fechar o app.
 
 ## Compilar
 
