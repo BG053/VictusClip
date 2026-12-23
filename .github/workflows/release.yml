@@ -1,0 +1,48 @@
+# Para lancar: git tag v1.0.0  e  git push origin v1.0.0
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      LLVM_URL: https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip
+      LLVM_SHA256: 3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797
+    steps:
+      - uses: actions/checkout@v5
+      - name: Versão a partir da tag
+        shell: pwsh
+        run: |
+          $v = $env:GITHUB_REF_NAME.TrimStart('v')
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Tag precisa ser vX.Y.Z" }
+          "VERSION=$v" >> $env:GITHUB_ENV
+          $c = Get-Content res/app.rc -Raw
+          $c = $c -replace 'VERSION \d+,\d+,\d+,0', "VERSION $($v -replace '\.', ','),0" -replace '"FileVersion", "[\d.]+"', "`"FileVersion`", `"$v`""
+          Set-Content res/app.rc $c -Encoding utf8NoBOM
+      - name: Compilador
+        shell: pwsh
+        run: |
+          Invoke-WebRequest $env:LLVM_URL -OutFile llvm.zip
+          if ((Get-FileHash llvm.zip -Algorithm SHA256).Hash -ne $env:LLVM_SHA256) { throw 'hash do compilador nao confere' }
+          Expand-Archive llvm.zip C:\llvm
+          "LLVM_MINGW=$((Get-ChildItem C:\llvm -Directory)[0].FullName)" >> $env:GITHUB_ENV
+      - name: Compilar
+        shell: cmd
+        run: build.cmd
+      - name: Instalador
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$env:VERSION" installer\VictusClip.iss
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC falhou' }
+      - name: Publicar
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Copy-Item VictusClip.exe "VictusClip-$env:VERSION.exe"
+          $notes = "- **VictusClip-Setup-$env:VERSION.exe**: instalador (recomendado).`n- **VictusClip-$env:VERSION.exe**: o app solto, sem instalar.`n`nO executável não tem assinatura digital paga, então o Windows pode mostrar o aviso do SmartScreen na primeira vez.`n`nCriado e desenvolvido por [BG053](https://github.com/BG053)."
+          gh release create $env:GITHUB_REF_NAME "installer\Output\VictusClip-Setup-$env:VERSION.exe" "VictusClip-$env:VERSION.exe" --title "VictusClip $env:VERSION" --notes $notes

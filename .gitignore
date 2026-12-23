@@ -1,0 +1,4 @@
+build/
+third_party/igcl_api.h
+*.exe
+installer/Output/
