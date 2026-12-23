@@ -49,7 +49,7 @@ void logf(const char* f, ...) {
 struct Field { const wchar_t* k; int* v; int lo, hi; };
 static std::vector<Field> fields(Config& c) {
     return {{L"replay", &c.replayOn, 0, 1}, {L"segundos", &c.replaySec, 15, 1200}, {L"mbps", &c.mbps, 4, 100}, {L"fps", &c.fps, 30, 144}, {L"somSistema", &c.sysAudio, 0, 1}, {L"microfone", &c.mic, 0, 1}, {L"volumeSistema", &c.sysVol, 0, 200}, {L"volumeMicrofone", &c.micVol, 0, 200},
-            {L"tela", &c.monitor, 0, 15}, {L"saturacao", &c.saturation, 0, 200}, {L"driverStudio", &c.driverStudio, 0, 1}, {L"driverLimpo", &c.driverClean, 0, 1}, {L"driverSomente", &c.driverOnly, 0, 1}, {L"driverAviso", &c.driverCheck, 0, 1}, {L"indicador", &c.indicator, 0, 1}, {L"indicadorCanto", &c.indPos, 0, 3},
+            {L"tela", &c.monitor, 0, 15}, {L"capturaAntiga", &c.oldCapture, 0, 1}, {L"saturacao", &c.saturation, 0, 200}, {L"driverStudio", &c.driverStudio, 0, 1}, {L"driverLimpo", &c.driverClean, 0, 1}, {L"driverSomente", &c.driverOnly, 0, 1}, {L"driverAviso", &c.driverCheck, 0, 1}, {L"indicador", &c.indicator, 0, 1}, {L"indicadorCanto", &c.indPos, 0, 3},
             {L"tecla0", &c.hk[0], 0, 0xFFFFFFF}, {L"tecla1", &c.hk[1], 0, 0xFFFFFFF}, {L"tecla2", &c.hk[2], 0, 0xFFFFFFF}, {L"tecla3", &c.hk[3], 0, 0xFFFFFFF}, {L"tecla4", &c.hk[4], 0, 0xFFFFFFF}, {L"tecla5", &c.hk[5], 0, 0xFFFFFFF},
             {L"osd", &c.osd, 0, 1}, {L"osdPosicao", &c.osdPos, 0, 5}, {L"osdDetalhe", &c.osdLevel, 0, 2}, {L"osdGrafico", &c.osdGraph, 0, 1}, {L"osdNucleos", &c.osdCores, 0, 1}, {L"osdTamanho", &c.osdScale, 70, 200}, {L"osdContraste", &c.osdContrast, 0, 100}, {L"osdFundo", &c.osdAlpha, 0, 100}, {L"osdNosClipes", &c.osdClip, 0, 1}};
 }

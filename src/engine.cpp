@@ -3,6 +3,7 @@
 // CPU le, sem copias no caminho; so' esses 3 MB por quadro vao para a RTX, que codifica no circuito dedicado.
 // Para nao pesar no jogo: um despertar por quadro, nada no motor 3D da RTX e nada no cache de disco do Windows.
 #include "engine.h"
+#include "grab.h"
 #include "mp4.h"
 #include <d3d11.h>
 #include <dxgi1_6.h>
@@ -95,7 +96,7 @@ struct Engine {
     std::thread tVid, tDisk, tAud; std::vector<std::thread> jobs; std::mutex jobsM;
     int64_t t0 = 0; int W = 0, H = 0; UINT P = 0;            // P = bytes por linha da imagem convertida
     // Intel (ou a GPU dona da tela)
-    Com<IDXGIOutput1> out; Com<ID3D11Device> dev; Com<ID3D11DeviceContext> ctx; Com<IDXGIOutputDuplication> dup;
+    Com<IDXGIOutput1> out; Com<ID3D11Device> dev; Com<ID3D11DeviceContext> ctx; ScreenGrab cap; Com<IDXGIOutputDuplication> dup; bool oldWay = false; int capMiss = 0, told = -1; int64_t lastImg = 0, newAt = 0, pause = 0;   // cap: captura nova; dup: a antiga, para quando a nova nao serve
     Com<ID3D11Buffer> nv12, rd; Com<ID3D11UnorderedAccessView> uv; Com<ID3D11Texture2D> copy; bool have = false; int srcW = 0, srcH = 0, misses = 0; int64_t retryAt = 0; HRESULT lastErr = 0;
     // RTX
     Com<ID3D11Device> ndev; HMODULE nvdll = nullptr; NV_ENCODE_API_FUNCTION_LIST nv{}; void* enc = nullptr;
@@ -136,18 +137,30 @@ struct Engine {
         if (FAILED(r = dev->CreateBuffer(&cd, &sd, cb.put())) || FAILED(r = dev->CreateUnorderedAccessView(nv12, &u, uv.put())) || FAILED(r = dev->CreateSamplerState(&sm, ss.put())) || FAILED(r = dev->CreateComputeShader(kNv12, sizeof kNv12, nullptr, cs.put()))) { logf("conversao de cor: %08lx", r); return false; }
         ctx->CSSetShader(cs, nullptr, 0); ctx->CSSetConstantBuffers(0, 1, &cb.p); ctx->CSSetSamplers(0, 1, &ss.p); return true;
     }
-    void dropCapture() { dup.reset(); if (ctx) ctx->ClearState(); copy.reset(); uv.reset(); rd.reset(); nv12.reset(); ctx.reset(); dev.reset(); out.reset(); have = false; misses = 0; }
-    bool openDup() {                                         // no inicio e depois de tela bloqueada, UAC, troca de resolucao...
-        if (now100() < retryAt) return false;
-        retryAt = now100() + 2500000; if (!dev && !initCapture()) { dropCapture(); return false; }
+    void dropCapture() { cap.close(); dup.reset(); if (ctx) ctx->ClearState(); copy.reset(); uv.reset(); rd.reset(); nv12.reset(); ctx.reset(); dev.reset(); out.reset(); have = false; misses = 0; }
+    void tell(int way) { if (told != way) logf(way ? "captura pela duplicacao da tela" : "captura pelo Windows.Graphics.Capture"); told = way; }
+    bool openDup(bool hdr) {
         // A versao 1 entrega a imagem no formato em que o jogo desenha; a antiga faz o Windows converter cada quadro.
-        const DXGI_FORMAT fm[] = {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM}; Com<IDXGIOutput5> o5; Com<IDXGIOutput6> o6; DXGI_OUTPUT_DESC1 d{};
-        bool hdr = SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput6), o6.vput())) && SUCCEEDED(o6->GetDesc1(&d)) && d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-        HRESULT r = E_FAIL; if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput5), o5.vput()))) r = o5->DuplicateOutput1(dev, 0, hdr ? 1 : 3, fm, dup.put());
+        const DXGI_FORMAT fm[] = {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM}; Com<IDXGIOutput5> o5; HRESULT r = E_FAIL;
+        if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput5), o5.vput()))) r = o5->DuplicateOutput1(dev, 0, hdr ? 1 : 3, fm, dup.put());
         if (FAILED(r) && r != E_ACCESSDENIED) r = out->DuplicateOutput(dev, dup.put());
         if (SUCCEEDED(r)) { misses = 0; lastErr = 0; return true; }
-        if (r != E_ACCESSDENIED && r != lastErr) logf("DuplicateOutput: %08lx", r); lastErr = r; dup.reset();
-        if (r != E_ACCESSDENIED || ++misses > 40) dropCapture();   // objetos velhos: recomeca do zero
+        if (r != E_ACCESSDENIED && r != lastErr) logf("DuplicateOutput: %08lx", r); lastErr = r; dup.reset(); return false;
+    }
+    bool openScreen() {                                      // no inicio e depois de tela bloqueada, UAC, troca de resolucao...
+        if (now100() < retryAt) return false;
+        retryAt = now100() + 2500000; HDESK dk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS); if (!dk) return false; CloseDesktop(dk);   // tela bloqueada ou pedido de administrador: espera
+        if (!dev && !initCapture()) { dropCapture(); return false; }
+        Com<IDXGIOutput6> o6; DXGI_OUTPUT_DESC1 d{};
+        bool hdr = SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput6), o6.vput())) && SUCCEEDED(o6->GetDesc1(&d)) && d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        if (!oldWay && !hdr) {
+            DXGI_OUTPUT_DESC m{}; out->GetDesc(&m); int k = cap.open(dev, m.Monitor, cfg.fps);
+            if (k > 0) { capMiss = 0; pause = 0; cur = {}; lastImg = now100(); tell(0); return true; }
+            if (k < 0) oldWay = true; else if (++capMiss < 4) return false;
+        }
+        if (openDup(hdr)) {                                  // fica na antiga e tenta a nova de novo mais tarde, cada vez com mais folga
+            pause = std::min<int64_t>(36000000000, std::max<int64_t>(600000000, pause * 2)); newAt = hdr || oldWay ? INT64_MAX : now100() + pause; tell(1); return true; }
+        if (lastErr != E_ACCESSDENIED || ++misses > 40) dropCapture();   // objetos velhos: recomeca do zero
         return false;
     }
     bool initEncoder() {
@@ -181,7 +194,7 @@ struct Engine {
         vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709; vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
         NV_ENC_INITIALIZE_PARAMS ip{}; ip.version = NV_ENC_INITIALIZE_PARAMS_VER; ip.encodeGUID = NV_ENC_CODEC_H264_GUID; ip.presetGUID = NV_ENC_PRESET_P1_GUID;
         ip.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY; ip.encodeWidth = ip.darWidth = W; ip.encodeHeight = ip.darHeight = H;
-        ip.frameRateNum = cfg.fps; ip.frameRateDen = 1; ip.enablePTD = 1; ip.encodeConfig = &c;
+        ip.frameRateNum = cfg.fps * 5 / 4; ip.frameRateDen = 1; ip.enablePTD = 1; ip.encodeConfig = &c;
         if ((s = nv.nvEncInitializeEncoder(enc, &ip))) { fail(fmtw(L"Falha ao iniciar o NVENC (erro %d).", s)); return false; }
         NV_ENC_CREATE_INPUT_BUFFER ib{}; ib.version = NV_ENC_CREATE_INPUT_BUFFER_VER; ib.width = W; ib.height = H; ib.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
         NV_ENC_CREATE_BITSTREAM_BUFFER bb{}; bb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
@@ -257,10 +270,10 @@ struct Engine {
 
     // ---------------- thread de video ----------------
     // Um passo por quadro: recolhe o que o NVENC terminou, manda a imagem convertida no passo anterior e pega a proxima.
+    // Captura nova: o Windows marca o ritmo, a thread acorda uma vez por imagem e cada quadro leva a hora em que ela foi montada.
     // Cada GPU tem um intervalo inteiro para fazer a sua parte, entao a thread nunca fica parada esperando por elas.
-    bool convert(IDXGIResource* res) {
-        Com<ID3D11Texture2D> tex; Com<ID3D11ShaderResourceView> sv; if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), tex.vput()))) return false;
-        D3D11_TEXTURE2D_DESC td; tex->GetDesc(&td); if (td.Width != (UINT)srcW || td.Height != (UINT)srcH) { logf("imagem %ux%u (formato %d) -> video %dx%d", td.Width, td.Height, td.Format, W, H); srcW = td.Width; srcH = td.Height; copy.reset(); }
+    bool convert(ID3D11Texture2D* tex) {
+        Com<ID3D11ShaderResourceView> sv; D3D11_TEXTURE2D_DESC td; tex->GetDesc(&td); if (td.Width != (UINT)srcW || td.Height != (UINT)srcH) { logf("imagem %ux%u (formato %d) -> video %dx%d", td.Width, td.Height, td.Format, W, H); srcW = td.Width; srcH = td.Height; copy.reset(); }
         if (FAILED(dev->CreateShaderResourceView(tex, nullptr, sv.put()))) {   // GPU que nao deixa ler a imagem direto
             if (!copy) { td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.MiscFlags = td.CPUAccessFlags = 0; td.Usage = D3D11_USAGE_DEFAULT; if (FAILED(dev->CreateTexture2D(&td, nullptr, copy.put()))) return false; }
             ctx->CopyResource(copy, tex); if (FAILED(dev->CreateShaderResourceView(copy, nullptr, sv.put()))) return false;
@@ -278,7 +291,7 @@ struct Engine {
             int64_t left = end - now100(); DXGI_OUTDUPL_FRAME_INFO fi{}; Com<IDXGIResource> res; HRESULT r = dup->AcquireNextFrame(left > 0 ? (UINT)((left + 9999) / 10000) : 0, &fi, res.put());
             if (r == DXGI_ERROR_WAIT_TIMEOUT) return moved; if (FAILED(r)) return -1;
             bool seen = cur.visible, img = fi.LastPresentTime.QuadPart || !have; int px = cur.x, py = cur.y; readCursor(fi); moved |= fi.PointerShapeBufferSize || seen != cur.visible || (cur.visible && (px != cur.x || py != cur.y));
-            bool ok = !img || convert(res); res.reset(); dup->ReleaseFrame(); wakes++; if (!ok) return -1; if (img) return 2;
+            Com<ID3D11Texture2D> tex; bool ok = !img || (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), tex.vput())) && convert(tex)); tex.reset(); res.reset(); dup->ReleaseFrame(); wakes++; if (!ok) return -1; if (img) return 2;
             if (left <= 0) return moved; if (moved) end = std::min(end, now100() + std::min<int64_t>(40000, 5000000 / cfg.fps));   // o mouse avisa antes da imagem: espera um pouco por ela
         }
     }
@@ -315,14 +328,22 @@ struct Engine {
     }
     void waitShot() { for (int i = 0; i < 35 && wantShot && !quit; i++) Sleep(20); }
     void video() {
-        SetThreadDescription(GetCurrentThread(), L"video"); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);   // sem MMCSS: nao passa na frente do jogo
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED); SetThreadDescription(GetCurrentThread(), L"video"); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);   // sem MMCSS: nao passa na frente do jogo
         HANDLE tm = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         auto at = [&](int64_t s) { return s * 10000000 / cfg.fps; }; auto slotNow = [&] { return rel() * cfg.fps / 10000000; }; int64_t slot = -1, pts = 0; bool fresh = false;
         while (!quit) {
-            int64_t wait = at(slot + 1) - rel(); if (wait > 0) { LARGE_INTEGER d; d.QuadPart = -wait; SetWaitableTimer(tm, &d, 0, nullptr, nullptr, FALSE); WaitForSingleObject(tm, 100); }
+            int64_t wait = at(slot + 1) - rel(); if (cap) cap.wait(g_syncTest ? at(1) : fresh || sent ? at(2) : lastPts + KEEP - rel(), evQuit); else if (wait > 0) { LARGE_INTEGER d; d.QuadPart = -wait; SetWaitableTimer(tm, &d, 0, nullptr, nullptr, FALSE); WaitForSingleObject(tm, 100); }
             collect(); if (fresh) { fresh = false; if (!send(pts, true)) break; }
             if (wantShot && have) { takeShot(); wantShot = false; }
-            if (!dup) { bool ok = openDup(); if (!ok) WaitForSingleObject(evQuit, 100); slot = std::max(slot, slotNow()); if (!ok) continue; }
+            if (cap) {
+                Com<ID3D11Texture2D> tex; int64_t when = 0; int lost = 0, r = cap.next(tex, when, lost); if (r > 0 && !convert(tex)) r = -1; tex.reset(); if (r < 0) { bool was = have; dropCapture(); retryAt = was ? 0 : now100() + 2500000; continue; }
+                cap.done(); late += lost; if (r) { wakes++; lastImg = now100(); } if (r || (g_syncTest && have)) { pts = std::max({(int64_t)0, lastPts + 10000, r ? when - t0 : rel()}); fresh = true; }
+                else if (have && rel() - lastPts >= KEEP) { collect(); if (!send(rel(), false)) break; }
+                if (now100() - lastImg > 100000000) cap.close();   // 10 s sem imagem: tela parada, ou captura que morreu calada. Reabrir custa pouco e traz a imagem atual
+                continue;
+            }
+            if (!dup) { bool ok = openScreen(); if (!ok) WaitForSingleObject(evQuit, 100); slot = std::max(slot, slotNow()); if (!ok || cap) continue; }
+            if (now100() >= newAt) { dup.reset(); retryAt = 0; continue; }
             int64_t s = slotNow(); if (s > slot + 1) late += s - slot - 1;
             // Sem novidade na tela a thread dorme aqui: so' acorda quando algo muda ou para o quadro de manutencao.
             int64_t idle = g_syncTest ? 0 : sent ? at(1) : std::max<int64_t>(0, lastPts + KEEP - rel()); int g = grab(idle);
@@ -333,7 +354,7 @@ struct Engine {
             else slot = s - 1;                               // nada mudou: tempo parado nao conta como atraso
         }
         collect(); if (g_syncTest) logf("cpu video %.2f s, %llu capturas", cpu(), (unsigned long long)wakes);
-        dropCapture(); CloseHandle(tm);
+        dropCapture(); cap.free(); CloseHandle(tm); CoUninitialize();
     }
 
     // ---------------- guarda no replay e na gravacao ----------------
@@ -459,7 +480,7 @@ struct Engine {
         if (cfg.replayOn) {
             if (!ring.open((uint64_t)(cfg.replaySec + 4) * (cfg.mbps * 1100000ull + 200000) / 8 + (32u << 20))) { fail(L"Não foi possível criar o buffer de replay no disco. Confira o espaço livre."); return false; }
         }
-        setAudio(cfg); t0 = now100(); up = true;
+        setAudio(cfg); oldWay = cfg.oldCapture; t0 = now100(); up = true;
         tVid = std::thread([this] { video(); }); tAud = std::thread([this] { audio(); }); if (ring.blocks) tDisk = std::thread([this] { disk(); });
         logf("motor ligado: %dx%d @%d, %d Mbps, replay %d s", W, H, cfg.fps, cfg.mbps, cfg.replayOn ? cfg.replaySec : 0);
         return true;

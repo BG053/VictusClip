@@ -33,7 +33,7 @@ inline void background(const wchar_t* name) {           // tarefa sem pressa: nu
 
 struct Config {
     int replayOn = 1, replaySec = 150, mbps = 20, fps = 60;
-    int sysAudio = 1, mic = 0, sysVol = 100, micVol = 100, monitor = 0;
+    int sysAudio = 1, mic = 0, sysVol = 100, micVol = 100, monitor = 0, oldCapture = 0;   // oldCapture: volta para a duplicacao da tela
     int saturation = 100, driverStudio = 0, driverClean = 0, driverOnly = 0, driverCheck = 1, indicator = 1, indPos = 2;
     int osd = 0, osdPos = 4, osdLevel = 2, osdGraph = 1, osdCores = 1, osdScale = 100, osdContrast = 100, osdAlpha = 75, osdClip = 0;
     int hk[6] = {};                                       // MAKELONG(vk, mods)
