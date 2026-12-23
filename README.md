@@ -50,7 +50,11 @@ Victus 15 (i5-13420H, RTX 3050 6GB), replay ligado em 1080p a 60 quadros/s, tela
 | RTX 3050 | codificador de vídeo, cópia da imagem e 19 MB de VRAM; nada no motor 3D, que é o do jogo |
 | GPU Intel | cerca de 4%, para converter a imagem |
 
-Em um teste que imita um jogo pesado em tela cheia, gravar custou no máximo 0,8% dos fps a 60 quadros/s e 1,2% a 144. O replay fica em um arquivo temporário no SSD, escrito em blocos de 1 MB e em prioridade baixa; some ao fechar o app. O painel só ocupa memória enquanto está aberto (cerca de 200 MB, do Edge embutido).
+No CS2 (tela cheia em janela, V-Sync a 144), alternando 8 vezes entre gravar e não gravar durante a partida: 142 fps sem gravar e 141 gravando. Em cenas muito pesadas a diferença pode ser maior.
+
+No Windows 11 24H2 ou mais novo, a tela é capturada pelo Windows.Graphics.Capture com ritmo limitado, e o jogo continua indo direto para o monitor. Em versões anteriores e em telas HDR, a captura é pela duplicação da tela, que em notebook híbrido faz o Windows remontar cada quadro do jogo e custa mais fps. `capturaAntiga=1` no `config.ini` força esse modo.
+
+O replay fica em um arquivo temporário no SSD, escrito em blocos de 1 MB e em prioridade baixa; some ao fechar o app. O painel só ocupa memória enquanto está aberto (cerca de 200 MB, do Edge embutido).
 
 ## Compilar
 

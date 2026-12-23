@@ -332,7 +332,7 @@ struct Engine {
         HANDLE tm = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         auto at = [&](int64_t s) { return s * 10000000 / cfg.fps; }; auto slotNow = [&] { return rel() * cfg.fps / 10000000; }; int64_t slot = -1, pts = 0; bool fresh = false;
         while (!quit) {
-            int64_t wait = at(slot + 1) - rel(); if (cap) cap.wait(g_syncTest ? at(1) : fresh || sent ? at(2) : lastPts + KEEP - rel(), evQuit); else if (wait > 0) { LARGE_INTEGER d; d.QuadPart = -wait; SetWaitableTimer(tm, &d, 0, nullptr, nullptr, FALSE); WaitForSingleObject(tm, 100); }
+            int64_t wait = at(slot + 1) - rel(); if (cap) cap.wait(g_syncTest ? at(1) : fresh || sent ? at(2) : have ? lastPts + KEEP - rel() : KEEP, evQuit); else if (wait > 0) { LARGE_INTEGER d; d.QuadPart = -wait; SetWaitableTimer(tm, &d, 0, nullptr, nullptr, FALSE); WaitForSingleObject(tm, 100); }
             collect(); if (fresh) { fresh = false; if (!send(pts, true)) break; }
             if (wantShot && have) { takeShot(); wantShot = false; }
             if (cap) {
