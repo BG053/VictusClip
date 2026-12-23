@@ -14,6 +14,8 @@ Um substituto leve para o NVIDIA App em notebooks: replay instantâneo, gravaç�
 
 Baixe o **VictusClip-Setup** em [Releases](https://github.com/BG053/VictusClip/releases/latest). Precisa de Windows 10 2004 ou mais novo e de uma placa NVIDIA com NVENC. O painel usa o WebView2, que já vem no Windows 11; sem ele, abre uma versão simples.
 
+O que melhorou em cada versão está em [O que mudou](CHANGELOG.md) e na página de cada uma, em [Releases](https://github.com/BG053/VictusClip/releases).
+
 ## Atalhos
 
 Todos podem ser trocados no painel (engrenagem, Configurações): clique no atalho e aperte a tecla nova.

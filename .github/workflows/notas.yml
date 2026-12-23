@@ -1,0 +1,23 @@
+# Leva o que mudou (CHANGELOG.md) para a pagina de cada versao ja' lancada
+name: Notas
+on:
+  push:
+    branches: [main]
+    paths: ['CHANGELOG.md', '.github/notas.ps1', '.github/workflows/notas.yml']
+permissions:
+  contents: write
+jobs:
+  notas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Atualizar as páginas
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          foreach ($tag in gh release list --limit 100 --json tagName --jq '.[].tagName') {
+            ./.github/notas.ps1 $tag.TrimStart('v') | Set-Content notas.md
+            gh release edit $tag --notes-file notas.md
+            if ($LASTEXITCODE -ne 0) { throw "nao deu para atualizar $tag" }
+          }

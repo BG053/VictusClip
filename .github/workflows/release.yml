@@ -1,4 +1,4 @@
-# Para lancar: git tag v1.0.0  e  git push origin v1.0.0
+# Para lancar: escreva o que mudou no CHANGELOG.md, depois  git tag v1.0.0  e  git push origin v1.0.0
 name: Release
 on:
   push:
@@ -19,6 +19,7 @@ jobs:
           $v = $env:GITHUB_REF_NAME.TrimStart('v')
           if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Tag precisa ser vX.Y.Z" }
           "VERSION=$v" >> $env:GITHUB_ENV
+          ./.github/notas.ps1 $v | Set-Content notas.md   # sem o que mudou nesta versao, o lancamento para aqui
           $c = Get-Content res/app.rc -Raw
           $c = $c -replace 'VERSION \d+,\d+,\d+,0', "VERSION $($v -replace '\.', ','),0" -replace '"FileVersion", "[\d.]+"', "`"FileVersion`", `"$v`""
           Set-Content res/app.rc $c -Encoding utf8NoBOM
@@ -47,5 +48,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           Copy-Item VictusClip.exe "VictusClip-$env:VERSION.exe"
-          $notes = "- **VictusClip-Setup-$env:VERSION.exe**: instalador (recomendado).`n- **VictusClip-$env:VERSION.exe**: o app solto, sem instalar.`n`nO executável não tem assinatura digital paga, então o Windows pode mostrar o aviso do SmartScreen na primeira vez.`n`nCriado e desenvolvido por [BG053](https://github.com/BG053)."
-          gh release create $env:GITHUB_REF_NAME "installer\Output\VictusClip-Setup-$env:VERSION.exe" "VictusClip-$env:VERSION.exe" --title "VictusClip $env:VERSION" --notes $notes
+          gh release create $env:GITHUB_REF_NAME "installer\Output\VictusClip-Setup-$env:VERSION.exe" "VictusClip-$env:VERSION.exe" --title "VictusClip $env:VERSION" --notes-file notas.md
