@@ -30,9 +30,9 @@ Config g_cfg;
 static const bool g_teste = wcsstr(GetCommandLineW(), L"--teste") != nullptr;         // segunda instancia isolada, para testar sem mexer na que esta' em uso
 static const bool g_visible = g_teste && wcsstr(GetCommandLineW(), L"--visivel");
 static const wchar_t *kClass = g_teste ? L"VictusClipTeste" : L"VictusClipMain", *kPanel = g_teste ? L"VictusClipTestePainel" : L"VictusClipPanel", *kRun = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-enum { WM_TRAY = WM_APP + 1, WM_CLIP, WM_RECDONE, WM_FAIL, WM_WARN, WM_CMD, WM_REFRESH, WM_DRVDONE, WM_STATS, WM_THUMBS, WM_AWAY, WM_WEB, WM_SLID, WM_TOASTPIC, WM_TOASTEND };
+enum { WM_TRAY = WM_APP + 1, WM_CLIP, WM_RECDONE, WM_FAIL, WM_WARN, WM_CMD, WM_REFRESH, WM_DRVDONE, WM_STATS, WM_THUMBS, WM_AWAY, WM_WEB, WM_SLID, WM_TOASTEND };
 enum { CMD_SAVE = 1, CMD_REC, CMD_REPLAY, CMD_PANEL, CMD_MIC, CMD_QUIT, CMD_FOLDER, CMD_OSD };
-enum { T_UI = 1, T_RETRY, T_COLOR, T_HOTKEY, T_DRIVER, T_HEALTH, T_SAVE, T_IND, T_EXCL, T_SLIDE };
+enum { T_UI = 1, T_RETRY, T_COLOR, T_HOTKEY, T_DRIVER, T_HEALTH, T_SAVE, T_IND, T_EXCL, T_SLIDE, T_TRIM };
 
 // ---------- utilidades ----------
 std::wstring fmtw(const wchar_t* f, ...) { wchar_t b[4096]; va_list a; va_start(a, f); _vsnwprintf(b, 4095, f, a); b[4095] = 0; va_end(a); return b; }
@@ -124,6 +124,10 @@ static void syncEngine() {                                   // deixa o motor no
     later([c, want] { if (want) engineStart(c, events()); else engineStop(); PostMessageW(g_main, WM_REFRESH, 0, 0); });
 }
 
+// Ligar o motor, salvar e abrir o painel usam memoria que so' serve naquele momento: pouco depois ela volta para o Windows.
+static void trimSoon(UINT ms = 3000) { if (g_main) SetTimer(g_main, T_TRIM, ms, nullptr); }
+static void trim() { if (g_panel) return; HEAP_OPTIMIZE_RESOURCES_INFORMATION h{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0}; HeapSetInformation(nullptr, HeapOptimizeResources, &h, sizeof h); SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); }
+
 // ---------- desenho ----------
 static Color Bg(255, 0x0B, 0x0B, 0x0C), PanelC(255, 0x26, 0x26, 0x28), Hi(255, 0x3A, 0x3A, 0x3D), Line(255, 0x3A, 0x40, 0x4B), Txt(255, 0xEC, 0xED, 0xEF), Muted(255, 0x9A, 0xA1, 0xAE), Cyan(255, 0x86, 0xCC, 0x1E), Red(255, 0xE8, 0x54, 0x3F), Amber(255, 0xE9, 0xA9, 0x3C), Good(255, 0x6C, 0xC9, 0x8E);
 static void rr(GraphicsPath& p, RectF r, float k) { k = std::min(k, std::min(r.Width, r.Height) / 2); float d = k * 2; p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.GetRight() - d, r.Y, d, d, 270, 90); p.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0, 90); p.AddArc(r.X, r.GetBottom() - d, d, d, 90, 90); p.CloseFigure(); }
@@ -154,8 +158,8 @@ static HWND overlay() { HWND w = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARE
 static RECT activeMonitor() { MONITORINFO mi{}; mi.cbSize = sizeof mi; HWND f = GetForegroundWindow(); GetMonitorInfoW(MonitorFromWindow(f ? f : g_main, MONITOR_DEFAULTTOPRIMARY), &mi); return mi.rcMonitor; }
 // ---- aviso em vidro ----
 // Desenhado aqui, sem WebView2: aparece durante o jogo e nao pode pesar.
-struct Toast { std::wstring a, b, path; Color c; int icon = 0; std::vector<uint32_t> back; int w = 0, h = 0, x = 0, y = 0; float k = 1; };
-static Toast g_t; static std::mutex g_tm; static HBITMAP g_tbmp; static std::atomic<unsigned> g_tgen{0};   // g_tbmp e' trocado com g_tm preso
+struct Toast { std::wstring a, b; Color c; int icon = 0; std::vector<uint32_t> back; int w = 0, h = 0, x = 0, y = 0; float k = 1; };
+static std::mutex g_tm; static HBITMAP g_tbmp; static std::atomic<unsigned> g_tgen{0};   // g_tbmp e' trocado com g_tm preso
 static const float TW = 364, TH = 80, TM = 18;               // corpo e margem da sombra
 static void toastBackdrop(Toast& t) {                        // o que esta' atras do cartao, desfocado
     int n = t.w * t.h; t.back.assign(n, 0xFF202422); BITMAPINFO bi{}; bi.bmiHeader = {sizeof(BITMAPINFOHEADER), t.w, -t.h, 1, 32, BI_RGB}; void* px; HDC s = GetDC(nullptr), m = CreateCompatibleDC(s); HBITMAP b = CreateDIBSection(s, &bi, DIB_RGB_COLORS, &px, nullptr, 0);
@@ -196,13 +200,10 @@ static void toastRun(HWND w, int x, int y, int W, int H, float k, unsigned gen) 
         if (rest) Sleep(60); else if (FAILED(DwmFlush())) Sleep(7); }
     DeleteDC(m); ReleaseDC(nullptr, s); if (gen == g_tgen) PostMessageW(g_main, WM_TOASTEND, gen, 0);
 }
-static void toast(const std::wstring& a, const std::wstring& b, Color c, int icon = 0, const std::wstring& path = L"") {
-    unsigned gen = ++g_tgen; Toast t; t.a = a; t.b = b; t.c = c; t.path = path; t.icon = icon ? icon : c.GetValue() == Amber.GetValue() || c.GetValue() == Red.GetValue() ? 0xE7BA : 0xE73E; float k = t.k = GetDpiForSystem() / 96.f; t.w = (int)((TW + 2 * TM) * k); t.h = (int)((TH + 2 * TM) * k);
-    RECT r = activeMonitor(); int top = g_cfg.osd && g_cfg.osdPos == 2 ? (int)(26 * k) : 0; t.x = r.right - t.w - (int)(4 * k); t.y = r.top + top + (int)(4 * k); toastBackdrop(t); toastSet(toastDraw(t, nullptr)); g_t = t;
+static void toast(const std::wstring& a, const std::wstring& b, Color c, int icon = 0, bool shot = false) {
+    unsigned gen = ++g_tgen; Toast t; t.a = a; t.b = b; t.c = c; t.icon = icon ? icon : c.GetValue() == Amber.GetValue() || c.GetValue() == Red.GetValue() ? 0xE7BA : 0xE73E; float k = t.k = GetDpiForSystem() / 96.f; t.w = (int)((TW + 2 * TM) * k); t.h = (int)((TH + 2 * TM) * k);
+    RECT r = activeMonitor(); int top = g_cfg.osd && g_cfg.osdPos == 2 ? (int)(26 * k) : 0; t.x = r.right - t.w - (int)(4 * k); t.y = r.top + top + (int)(4 * k); toastBackdrop(t); EngineShot s; std::unique_ptr<Bitmap> pic; if (shot && (s = engineShot()).w) pic.reset(new Bitmap(s.w, s.h, s.w * 4, PixelFormat32bppRGB, (BYTE*)s.px.data())); toastSet(toastDraw(t, pic.get()));
     if (!g_toast) g_toast = overlay(); HWND w = g_toast; ShowWindow(w, SW_SHOWNOACTIVATE); SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); std::thread(toastRun, w, t.x, t.y, t.w, t.h, k, gen).detach();
-    if (!path.empty()) std::thread([gen, path] {              // a miniatura chega um instante depois e entra no cartao
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); IShellItemImageFactory* f; HBITMAP h = nullptr; if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_IShellItemImageFactory, (void**)&f))) { if (FAILED(f->GetImage({270, 168}, (SIIGBF)(SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY), &h))) h = nullptr; f->Release(); }
-        CoUninitialize(); if (h && !PostMessageW(g_main, WM_TOASTPIC, gen, (LPARAM)h)) DeleteObject(h); }).detach();
 }
 static std::wstring clipLine(const std::wstring& path, int sec) {   // "Counter-Strike 2 · 2 min 30 s"
     size_t e = path.find_last_of(L'\\'), s = e == std::wstring::npos || !e ? e : path.find_last_of(L'\\', e - 1); std::wstring app = s == std::wstring::npos ? L"" : path.substr(s + 1, e - s - 1); return sec > 0 ? app + L" · " + dur(sec) : app;
@@ -540,7 +541,7 @@ static LRESULT CALLBACK panelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(w, m, wp, lp);
 }
 static bool canSlide() { BOOL a = TRUE; SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &a, 0); POINT p{g_homeX - 8, 8}; return a && !MonitorFromPoint(p, MONITOR_DEFAULTTONULL); }   // sem animacao no Windows, ou com outra tela a esquerda: abre direto
-static void dropPanel() { if (!g_panel) return; g_slideGen++; g_closing = false; webClose(); DestroyWindow(g_panel); SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); }
+static void dropPanel() { if (!g_panel) return; g_slideGen++; g_closing = false; webClose(); DestroyWindow(g_panel); trimSoon(2000); }
 static void closePanel() { if (!g_panel || g_closing) return; if (!canSlide()) { dropPanel(); return; } g_closing = true; slidePanel(false); }
 static void showPanel(bool toggle) {
     if (g_closing) dropPanel();
@@ -570,23 +571,22 @@ static LRESULT CALLBACK mainProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (lp == WM_RBUTTONUP) { HMENU h = CreatePopupMenu(); auto s = engineStats(); auto add = [&](int id, std::wstring t, int k, UINT f = 0) { if (k >= 0 && g_cfg.hk[k]) t += L"\t" + keyName(g_cfg.hk[k]); AppendMenuW(h, MF_STRING | f, id, t.c_str()); };
             add(CMD_SAVE, L"Salvar clipe", 0, g_cfg.replayOn ? 0 : MF_GRAYED); add(CMD_REC, s.recording ? L"Parar gravação" : L"Gravar", 1); add(CMD_REPLAY, L"Replay instantâneo", 2, g_cfg.replayOn ? MF_CHECKED : 0); add(CMD_MIC, L"Microfone", 4, g_cfg.mic ? MF_CHECKED : 0); add(CMD_OSD, L"Estatísticas na tela", 5, g_cfg.osd ? MF_CHECKED : 0); AppendMenuW(h, MF_SEPARATOR, 0, nullptr); add(CMD_PANEL, L"Abrir painel", 3); add(CMD_FOLDER, L"Abrir pasta dos clipes", -1); AppendMenuW(h, MF_SEPARATOR, 0, nullptr); add(CMD_QUIT, L"Sair", -1, g_drv.installing ? MF_GRAYED : 0);
             POINT p; GetCursorPos(&p); SetForegroundWindow(w); TrackPopupMenu(h, TPM_RIGHTBUTTON, p.x, p.y, 0, w, nullptr); PostMessageW(w, WM_NULL, 0, 0); DestroyMenu(h); } return 0;
-    case WM_TOASTPIC: { if ((unsigned)wp == g_tgen) { std::unique_ptr<Bitmap> p(Bitmap::FromHBITMAP((HBITMAP)lp, nullptr)); if (p && p->GetLastStatus() == Ok) toastSet(toastDraw(g_t, p.get())); } DeleteObject((HBITMAP)lp); return 0; }
-    case WM_TOASTEND: if ((unsigned)wp == g_tgen && g_toast) { DestroyWindow(g_toast); g_toast = nullptr; toastSet(nullptr); } return 0;
-    case WM_CLIP: { auto* p = (std::wstring*)lp; webSend(wp ? L"{\"clip\":true}" : L"{\"clip\":false}"); if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Clipe salvo", clipLine(*p, g_clipSec), Cyan, 0xE73E, *p); } else toast(L"O clipe não foi salvo", L"Confira o espaço livre no disco", Red); delete p; refresh(); return 0; }
-    case WM_RECDONE: { auto* p = (std::wstring*)lp; if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Gravação salva", clipLine(*p, g_recSec), Cyan, 0xE73E, *p); } else toast(L"A gravação teve erro de escrita", L"Confira o espaço livre no disco", Red); delete p; g_recWanted = false; tray(NIM_MODIFY); indicators(); refresh(); return 0; }
+    case WM_TOASTEND: if ((unsigned)wp == g_tgen && g_toast) { DestroyWindow(g_toast); g_toast = nullptr; toastSet(nullptr); trimSoon(); } return 0;
+    case WM_CLIP: { auto* p = (std::wstring*)lp; webSend(wp ? L"{\"clip\":true}" : L"{\"clip\":false}"); if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Clipe salvo", clipLine(*p, g_clipSec), Cyan, 0xE73E, true); } else toast(L"O clipe não foi salvo", L"Confira o espaço livre no disco", Red); delete p; refresh(); return 0; }
+    case WM_RECDONE: { auto* p = (std::wstring*)lp; if (wp) { g_lastClip = *p; if (g_panel) loadThumbs(); toast(L"Gravação salva", clipLine(*p, g_recSec), Cyan, 0xE73E, true); } else toast(L"A gravação teve erro de escrita", L"Confira o espaço livre no disco", Red); delete p; g_recWanted = false; tray(NIM_MODIFY); indicators(); refresh(); return 0; }
     case WM_FAIL: { auto* p = (std::wstring*)lp; g_status = *p; delete p; later([] { engineStop(); PostMessageW(g_main, WM_REFRESH, 0, 0); }); g_recWanted = false; if (g_retries++ < 6) SetTimer(w, T_RETRY, 5000, nullptr); else toast(L"A captura parou", g_status, Red); return 0; }   // driver reiniciou, etc.: tenta religar
     case WM_WARN: { auto* p = (std::wstring*)lp; toast(L"Aviso", *p, Amber); delete p; return 0; }
-    case WM_REFRESH: { delete (std::wstring*)lp; if (wp == 1) { toast(L"Gravando", g_cfg.hk[1] ? keyName(g_cfg.hk[1]) + L" para parar" : L"Pare pelo painel", Red, 0xE7C8); } if (wp == 2) { g_recWanted = false; toast(L"Não foi possível gravar", g_status.empty() ? L"Confira a pasta dos clipes" : g_status, Red); } auto s = engineStats(); if (s.running) SetTimer(w, T_HEALTH, 20000, nullptr); tray(NIM_MODIFY); indicators(); refresh(); return 0; }
+    case WM_REFRESH: { delete (std::wstring*)lp; if (wp == 1) { toast(L"Gravando", g_cfg.hk[1] ? keyName(g_cfg.hk[1]) + L" para parar" : L"Pare pelo painel", Red, 0xE7C8); } if (wp == 2) { g_recWanted = false; toast(L"Não foi possível gravar", g_status.empty() ? L"Confira a pasta dos clipes" : g_status, Red); } auto s = engineStats(); if (s.running) SetTimer(w, T_HEALTH, 20000, nullptr); trimSoon(5000); tray(NIM_MODIFY); indicators(); refresh(); return 0; }
     case WM_DRVDONE:
         if (wp <= 1) { auto* d = (DriverInfo*)lp; g_drv.checking = false; g_drv.installed = installedDriver(); if (d->ok) { g_drv.latest = *d; if (!wp && compareVersion(g_drv.installed, d->version) < 0) tray(NIM_MODIFY, L"Driver NVIDIA novo", (L"Versão " + d->version + L" disponível. Abra o painel na aba Driver.").c_str()); } else if (wp) g_drv.msg = d->unknownGpu ? L"Sua placa não está na lista de drivers da NVIDIA." : L"Não consegui falar com a NVIDIA. Verifique a internet."; delete d; }
         else if (wp == 10) { g_drv.installing = true; g_pausedForDriver = true; engineStop(); tray(NIM_MODIFY); }          // solta a RTX antes de trocar o driver
         else { auto* e = (std::wstring*)lp; g_drv.busy = g_drv.installing = false; g_drv.permille = -1; g_pausedForDriver = false; g_drv.installed = installedDriver(); g_drv.msg = !e->empty() ? *e : wp == 12 ? L"Driver instalado. Reinicie o notebook para concluir." : L"Driver instalado."; delete e; g_retries = 0; syncEngine(); SetTimer(w, T_COLOR, 3000, nullptr); tray(NIM_MODIFY, L"Driver NVIDIA", g_drv.msg.c_str()); }
-        refresh(); return 0;
+        refresh(); trimSoon(); return 0;
     case WM_TIMER:
         if (wp == T_HOTKEY) { if (g_capture < 0) hotkeys(true); } else if (wp == T_DRIVER) { SetTimer(w, T_DRIVER, 24 * 3600 * 1000, nullptr); if (g_cfg.driverCheck) checkDriver(false); } else KillTimer(w, wp);
         if (wp == T_RETRY && !engineRunning()) syncEngine(); if (wp == T_HEALTH && engineRunning()) { g_retries = 0; g_status.clear(); refresh(); }
         if (wp == T_EXCL) checkExclusive();
-        if (wp == T_IND) indicators();
+        if (wp == T_IND) indicators(); if (wp == T_TRIM) trim();
         if (wp == T_SAVE) g_cfg.save();
         if (wp == T_COLOR) { int s = g_cfg.saturation; g_cfg.save(); later([s] { g_colorOk = applySaturation(s) || s == 100; PostMessageW(g_main, WM_REFRESH, 0, 0); }); } return 0;
     case WM_DISPLAYCHANGE: if (g_cfg.saturation != 100) SetTimer(w, T_COLOR, 1500, nullptr); return 0;
@@ -601,6 +601,7 @@ static int testMode(int sec, std::wstring dir) {             // teste sem interf
     std::atomic<int> left{2}; std::atomic<bool> bad{false}; EngineEvents e; e.clipSaved = e.recordStopped = [&](bool ok, std::wstring) { if (!ok) bad = true; left--; }; e.failed = e.warned = [&](std::wstring s) { logf("teste: %ls", s.c_str()); bad = true; };
     Config c = g_cfg; c.replayOn = 1; if (!engineStart(c, e)) return 2; Sleep(1000); if (!engineRecordStart(dir + L"\\gravacao.mp4")) return 3; Sleep(sec * 1000); FILETIME a, b, k1, u1; GetProcessTimes(GetCurrentProcess(), &a, &b, &k1, &u1); auto s = engineStats();
     engineSaveClip(dir + L"\\clipe.mp4"); engineRecordStop(); engineStop(); auto t = [](FILETIME f) { return (((uint64_t)f.dwHighDateTime << 32) | f.dwLowDateTime) / 1e7; };
+    if (auto p = engineShot(); p.w) if (FILE* o = _wfopen((dir + L"\\miniatura.bgra").c_str(), L"wb")) { fwrite(p.px.data(), 4, p.px.size(), o); fclose(o); }
     logf("teste: %llu quadros, %llu atrasados, buffer %.1f s / %.1f MB, CPU %.2f s em %d s", (unsigned long long)s.frames, (unsigned long long)s.late, s.bufferedSec, s.bufferMB, t(k1) + t(u1), sec + 1); return bad || left ? 4 : 0;
 }
 

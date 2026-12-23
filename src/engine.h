@@ -13,6 +13,8 @@ bool engineSaveClip(const std::wstring& path);               // false se nao ha 
 bool engineRecordStart(const std::wstring& path);
 void engineRecordStop();
 EngineStats engineStats();
+struct EngineShot { int w = 0, h = 0; std::vector<uint32_t> px; };
+EngineShot engineShot();                                     // miniatura da tela no momento em que o clipe foi pedido
 extern bool g_syncTest;                                     // teste: injeta bloco branco e tom a cada segundo
 struct MonitorInfo { std::wstring name; int w, h; };
 std::vector<MonitorInfo> listMonitors();

@@ -1,6 +1,7 @@
 // Captura -> RTX (NVENC) -> buffer de replay / gravacao.
-// Em notebook hibrido a tela pertence a GPU Intel; por isso a imagem e' capturada e convertida para NV12
-// la', e so' os 3 MB do quadro ja' convertido vao para a RTX codificar em hardware dedicado.
+// Em notebook hibrido a tela pertence a GPU Intel. Um calculo curto nela converte a imagem para NV12 direto em memoria que a
+// CPU le, sem copias no caminho; so' esses 3 MB por quadro vao para a RTX, que codifica no circuito dedicado.
+// Para nao pesar no jogo: um despertar por quadro, nada no motor 3D da RTX e nada no cache de disco do Windows.
 #include "engine.h"
 #include "mp4.h"
 #include <d3d11.h>
@@ -18,37 +19,46 @@
 #include <memory>
 #include <math.h>
 #include "../third_party/nvEncodeAPI.h"
+#include "nv12.h"
 
 bool g_syncTest = false;
 namespace {
 const int RATE = 48000;
 const int AAC_DELAY = 0;                                    // medido com --sync: o codificador AAC do Windows sai alinhado
-const int NBUF = 4;
 
-// ---------- buffer circular em arquivo temporario (fica no cache do Windows; some ao fechar) ----------
 static void yieldGpu(ID3D11Device* d) { Com<IDXGIDevice> x; if (d && SUCCEEDED(d->QueryInterface(__uuidof(IDXGIDevice), x.vput()))) x->SetGPUThreadPriority(-7); }   // o jogo sempre primeiro
+
+// ---------- replay em disco ----------
+// So' o bloco de 1 MB em montagem fica na RAM. Tudo protegido por Engine::rm, menos a escrita em si.
 struct Ring {
-    HANDLE f = INVALID_HANDLE_VALUE; uint64_t cap = 0, head = 0;
-    bool open(uint64_t c) {
-        cap = c; head = 0;
-        std::wstring p = appDataDir() + fmtw(L"\\replay-%lu.tmp", GetCurrentProcessId());
-        f = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, nullptr);
-        return f != INVALID_HANDLE_VALUE;
+    struct B { uint8_t* p; uint64_t id; };
+    HANDLE f = INVALID_HANDLE_VALUE; std::wstring path; uint64_t blocks = 0, head = 0; B cur{}; std::deque<B> full; uint8_t* spare = nullptr;
+    bool open(uint64_t cap) {
+        path = appDataDir() + fmtw(L"\\replay-%lu.tmp", GetCurrentProcessId()); head = 0;
+        f = CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_NO_BUFFERING, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return false;
+        blocks = (cap + BLK - 1) / BLK; FILE_ALLOCATION_INFO a; a.AllocationSize.QuadPart = blocks * BLK; if (!SetFileInformationByHandle(f, FileAllocationInfo, &a, sizeof a)) { close(); return false; }   // reserva o espaco ja'
+        lowIo(f); return true;
     }
-    void close() { if (f != INVALID_HANDLE_VALUE) CloseHandle(f); f = INVALID_HANDLE_VALUE; }
-    bool io(uint64_t off, void* d, uint32_t n, bool wr) {
-        uint8_t* p = (uint8_t*)d;
+    void close() {
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f); f = INVALID_HANDLE_VALUE; blocks = head = 0;
+        for (auto& b : full) VirtualFree(b.p, 0, MEM_RELEASE); full.clear(); if (cur.p) VirtualFree(cur.p, 0, MEM_RELEASE); if (spare) VirtualFree(spare, 0, MEM_RELEASE); cur.p = spare = nullptr;
+    }
+    bool put(const uint8_t* d, uint32_t n, bool& wake) {
+        if (full.size() > 64) return false;                  // disco parado ha' muitos segundos
         while (n) {
-            uint64_t at = off % cap; uint32_t k = (uint32_t)std::min<uint64_t>(n, cap - at); DWORD done = 0;
-            OVERLAPPED o{}; o.Offset = (DWORD)at; o.OffsetHigh = (DWORD)(at >> 32);
-            if (!(wr ? WriteFile(f, p, k, &done, &o) : ReadFile(f, p, k, &done, &o)) || done != k) return false;
-            p += k; off += k; n -= k;
+            if (!cur.p) { cur = {spare ? spare : ioPages(), head / BLK}; spare = nullptr; if (!cur.p) return false; }
+            uint32_t at = head % BLK, k = std::min(n, BLK - at); memcpy(cur.p + at, d, k); head += k; d += k; n -= k;
+            if (!(head % BLK)) { full.push_back(cur); cur.p = nullptr; wake = true; }
         }
         return true;
     }
+    void give(uint8_t* p) { if (spare) VirtualFree(p, 0, MEM_RELEASE); else spare = p; }
+    bool write(const B& b) const { return ioAt(f, true, b.p, BLK, b.id % blocks * BLK); }
+    bool gone(uint64_t id) const { return head / BLK > id + blocks; }   // ja' sobrescrito
+    uint64_t low() const { uint64_t h = head / BLK; return h >= blocks ? (h - blocks + 1) * BLK : 0; }
 };
-struct Pkt { int64_t pts; uint64_t off; uint32_t size; bool key; };
+struct Pkt { int64_t pts; uint64_t off; uint32_t size : 31, key : 1; };
 
 struct Recorder {                                            // grava em thread propria: disco lento nao trava a captura
     struct Item { std::vector<uint8_t> d; int64_t pts; bool key, video; };
@@ -65,6 +75,7 @@ struct Recorder {                                            // grava em thread 
         cv.notify_one();
     }
     void run() {
+        background(L"gravacao");
         for (;;) {
             Item it;
             { std::unique_lock<std::mutex> l(m); cv.wait(l, [&] { return closing || !q.empty(); });
@@ -74,25 +85,25 @@ struct Recorder {                                            // grava em thread 
     }
 };
 
+std::mutex shotM; EngineShot shot;
 struct Cursor { bool visible = false; int x = 0, y = 0, w = 0, h = 0; std::vector<uint32_t> px; std::vector<uint8_t> inv; };
 
 struct Engine {
+    static const int64_t KEEP = 5000000, GOP = 20000000;     // tela parada: 2 quadros por segundo bastam; quadro-chave a cada 2 s
     Config cfg; EngineEvents ev;
-    std::atomic<bool> quit{false}, up{false}, forceKey{false}, sys{true}, mic{false}; std::atomic<float> sysGain{1}, micGain{1};
-    std::thread tCap, tOut, tAud; std::vector<std::thread> jobs; std::mutex jobsM;
-    int64_t t0 = 0; int W = 0, H = 0;
+    std::atomic<bool> quit{false}, up{false}, forceKey{false}, wantShot{false}, sys{true}, mic{false}; std::atomic<float> sysGain{1}, micGain{1};
+    std::thread tVid, tDisk, tAud; std::vector<std::thread> jobs; std::mutex jobsM;
+    int64_t t0 = 0; int W = 0, H = 0; UINT P = 0;            // P = bytes por linha da imagem convertida
     // Intel (ou a GPU dona da tela)
     Com<IDXGIOutput1> out; Com<ID3D11Device> dev; Com<ID3D11DeviceContext> ctx; Com<IDXGIOutputDuplication> dup;
-    Com<ID3D11VideoDevice> vdev; Com<ID3D11VideoContext> vctx; Com<ID3D11VideoProcessorEnumerator> vpe; Com<ID3D11VideoProcessor> vp;
-    Com<ID3D11Texture2D> nv12, stage, copyTex; Com<ID3D11VideoProcessorOutputView> vout; int srcW = 0, srcH = 0; RECT dst{};
-    bool held = false, mapped = false; D3D11_MAPPED_SUBRESOURCE map{};
+    Com<ID3D11Buffer> nv12, rd; Com<ID3D11UnorderedAccessView> uv; Com<ID3D11Texture2D> copy; bool have = false; int srcW = 0, srcH = 0, misses = 0; int64_t retryAt = 0; HRESULT lastErr = 0;
     // RTX
     Com<ID3D11Device> ndev; HMODULE nvdll = nullptr; NV_ENCODE_API_FUNCTION_LIST nv{}; void* enc = nullptr;
-    NV_ENC_INPUT_PTR in[NBUF]{}; NV_ENC_OUTPUT_PTR bs[NBUF]{}; std::vector<uint8_t> sps, pps;
-    std::mutex qm; std::condition_variable qcv; struct Job { int i; int64_t pts; bool stop; int src; }; std::deque<Job> work; bool busy[NBUF]{}; int inUse[NBUF]{};
+    NV_ENC_INPUT_PTR in = nullptr; NV_ENC_OUTPUT_PTR bs = nullptr; std::vector<uint8_t> sps, pps, au; bool sent = false; int64_t sentPts = 0, lastPts = -KEEP, lastKey = -GOP; uint32_t idx = 0;
     // buffer
-    std::mutex rm; Ring ring; std::deque<Pkt> vq, aq; std::shared_ptr<Recorder> rec; int64_t recStart = 0;
-    std::atomic<uint64_t> frames{0}, late{0}; std::atomic<int64_t> audioPts{0};
+    std::mutex rm; std::condition_variable dcv; bool diskQuit = false, skip = false; Ring ring; std::deque<Pkt> vq, aq; std::shared_ptr<Recorder> rec; int64_t recStart = 0;
+    std::atomic<uint64_t> frames{0}, late{0}; uint64_t wakes = 0; std::atomic<int64_t> audioPts{0}; HANDLE evQuit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~Engine() { CloseHandle(evQuit); }
 
     static double cpu() { FILETIME a, b, k, u; GetThreadTimes(GetCurrentThread(), &a, &b, &k, &u); return ((((uint64_t)k.dwHighDateTime + u.dwHighDateTime) << 32) + k.dwLowDateTime + (uint64_t)u.dwLowDateTime) / 1e7; }
     void fail(const std::wstring& s) { logf("falha: %ls", s.c_str()); if (ev.failed) ev.failed(s); }
@@ -110,54 +121,41 @@ struct Engine {
         ad = firstA; return SUCCEEDED(firstO->QueryInterface(__uuidof(IDXGIOutput1), out.vput()));
     }
     bool initCapture() {
-        Com<IDXGIAdapter1> ad;
-        if (!findOutput(ad)) return false;
-        HRESULT r = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                      nullptr, 0, D3D11_SDK_VERSION, dev.put(), nullptr, ctx.put());
+        Com<IDXGIAdapter1> ad; if (!findOutput(ad)) return false;
+        HRESULT r = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, nullptr, 0, D3D11_SDK_VERSION, dev.put(), nullptr, ctx.put());
         if (FAILED(r)) { logf("device da tela: %08lx", r); return false; }
-        Com<IDXGIDevice> dd; if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), dd.vput()))) dd->SetGPUThreadPriority(0);
-        dev->QueryInterface(__uuidof(ID3D11VideoDevice), vdev.vput()); ctx->QueryInterface(__uuidof(ID3D11VideoContext), vctx.vput());
-        if (!vdev || !vctx) return false;
-        D3D11_TEXTURE2D_DESC t{}; t.Width = W; t.Height = H; t.MipLevels = t.ArraySize = 1; t.Format = DXGI_FORMAT_NV12; t.SampleDesc.Count = 1;
-        t.BindFlags = D3D11_BIND_RENDER_TARGET;
-        if (FAILED(r = dev->CreateTexture2D(&t, nullptr, nv12.put()))) { logf("nv12: %08lx", r); return false; }
-        t.BindFlags = 0; t.Usage = D3D11_USAGE_STAGING; t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        if (FAILED(r = dev->CreateTexture2D(&t, nullptr, stage.put()))) { logf("staging: %08lx", r); return false; }
-        return true;
+        // Em GPU integrada a CPU le o proprio buffer onde o calculo escreve. Nas demais, passa por uma copia.
+        D3D11_FEATURE_DATA_D3D11_OPTIONS1 o1{}; dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS1, &o1, sizeof o1);
+        D3D11_BUFFER_DESC b{}; b.ByteWidth = P * H * 3 / 2; b.BindFlags = D3D11_BIND_UNORDERED_ACCESS; b.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS; b.CPUAccessFlags = o1.MapOnDefaultBuffers ? D3D11_CPU_ACCESS_READ : 0;
+        if (FAILED(r = dev->CreateBuffer(&b, nullptr, nv12.put()))) { logf("buffer da imagem: %08lx", r); return false; }
+        if (o1.MapOnDefaultBuffers) rd = nv12; else { b.BindFlags = b.MiscFlags = 0; b.Usage = D3D11_USAGE_STAGING; b.CPUAccessFlags = D3D11_CPU_ACCESS_READ; if (FAILED(r = dev->CreateBuffer(&b, nullptr, rd.put()))) { logf("staging: %08lx", r); return false; } }
+        struct { UINT p, h; float k[2]; } c = {P, (UINT)H, {1.f / W, 1.f / H}}; D3D11_BUFFER_DESC cd{}; cd.ByteWidth = sizeof c; cd.Usage = D3D11_USAGE_IMMUTABLE; cd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; D3D11_SUBRESOURCE_DATA sd{}; sd.pSysMem = &c;
+        D3D11_UNORDERED_ACCESS_VIEW_DESC u{}; u.Format = DXGI_FORMAT_R32_TYPELESS; u.ViewDimension = D3D11_UAV_DIMENSION_BUFFER; u.Buffer.NumElements = P * H * 3 / 8; u.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+        D3D11_SAMPLER_DESC sm{}; sm.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT; sm.AddressU = sm.AddressV = sm.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        Com<ID3D11Buffer> cb; Com<ID3D11SamplerState> ss; Com<ID3D11ComputeShader> cs;
+        if (FAILED(r = dev->CreateBuffer(&cd, &sd, cb.put())) || FAILED(r = dev->CreateUnorderedAccessView(nv12, &u, uv.put())) || FAILED(r = dev->CreateSamplerState(&sm, ss.put())) || FAILED(r = dev->CreateComputeShader(kNv12, sizeof kNv12, nullptr, cs.put()))) { logf("conversao de cor: %08lx", r); return false; }
+        ctx->CSSetShader(cs, nullptr, 0); ctx->CSSetConstantBuffers(0, 1, &cb.p); ctx->CSSetSamplers(0, 1, &ss.p); return true;
     }
-    void unmap() { if (mapped) { ctx->Unmap(stage, 0); mapped = false; } }
-    void dropCapture() {
-        unmap(); if (dup && held) dup->ReleaseFrame(); held = false;
-        dup.reset(); vout.reset(); vp.reset(); vpe.reset(); copyTex.reset(); srcW = 0;
-        nv12.reset(); stage.reset(); vctx.reset(); vdev.reset(); ctx.reset(); dev.reset(); out.reset();
-    }
-    bool initVp(int w, int h) {                              // BGRA -> NV12 BT.709, mantendo proporcao
-        if (srcW == w && srcH == h && vp) return true;
-        vout.reset(); vp.reset(); vpe.reset(); copyTex.reset();
-        D3D11_VIDEO_PROCESSOR_CONTENT_DESC c{}; c.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        c.InputFrameRate = c.OutputFrameRate = {60, 1}; c.InputWidth = w; c.InputHeight = h; c.OutputWidth = W; c.OutputHeight = H;
-        c.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
-        if (FAILED(vdev->CreateVideoProcessorEnumerator(&c, vpe.put())) || FAILED(vdev->CreateVideoProcessor(vpe, 0, vp.put()))) return false;
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC od{}; od.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        if (FAILED(vdev->CreateVideoProcessorOutputView(nv12, vpe, &od, vout.put()))) return false;
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE ci{}, co{}; co.YCbCr_Matrix = 1; co.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-        ci.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
-        vctx->VideoProcessorSetStreamColorSpace(vp, 0, &ci); vctx->VideoProcessorSetOutputColorSpace(vp, &co);
-        vctx->VideoProcessorSetStreamAutoProcessingMode(vp, 0, FALSE);
-        vctx->VideoProcessorSetStreamFrameFormat(vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-        double k = std::min((double)W / w, (double)H / h); int dw = (int)(w * k + .5) & ~1, dh = (int)(h * k + .5) & ~1;
-        dst.left = ((W - dw) / 2) & ~1; dst.top = ((H - dh) / 2) & ~1; dst.right = dst.left + dw; dst.bottom = dst.top + dh;
-        RECT s{0, 0, w, h}, full{0, 0, W, H};
-        vctx->VideoProcessorSetStreamSourceRect(vp, 0, TRUE, &s); vctx->VideoProcessorSetStreamDestRect(vp, 0, TRUE, &dst);
-        vctx->VideoProcessorSetOutputTargetRect(vp, TRUE, &full);
-        srcW = w; srcH = h; return true;
+    void dropCapture() { dup.reset(); if (ctx) ctx->ClearState(); copy.reset(); uv.reset(); rd.reset(); nv12.reset(); ctx.reset(); dev.reset(); out.reset(); have = false; misses = 0; }
+    bool openDup() {                                         // no inicio e depois de tela bloqueada, UAC, troca de resolucao...
+        if (now100() < retryAt) return false;
+        retryAt = now100() + 2500000; if (!dev && !initCapture()) { dropCapture(); return false; }
+        // A versao 1 entrega a imagem no formato em que o jogo desenha; a antiga faz o Windows converter cada quadro.
+        const DXGI_FORMAT fm[] = {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM}; Com<IDXGIOutput5> o5; Com<IDXGIOutput6> o6; DXGI_OUTPUT_DESC1 d{};
+        bool hdr = SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput6), o6.vput())) && SUCCEEDED(o6->GetDesc1(&d)) && d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        HRESULT r = E_FAIL; if (SUCCEEDED(out->QueryInterface(__uuidof(IDXGIOutput5), o5.vput()))) r = o5->DuplicateOutput1(dev, 0, hdr ? 1 : 3, fm, dup.put());
+        if (FAILED(r) && r != E_ACCESSDENIED) r = out->DuplicateOutput(dev, dup.put());
+        if (SUCCEEDED(r)) { misses = 0; lastErr = 0; return true; }
+        if (r != E_ACCESSDENIED && r != lastErr) logf("DuplicateOutput: %08lx", r); lastErr = r; dup.reset();
+        if (r != E_ACCESSDENIED || ++misses > 40) dropCapture();   // objetos velhos: recomeca do zero
+        return false;
     }
     bool initEncoder() {
         Com<IDXGIFactory1> f; CreateDXGIFactory1(__uuidof(IDXGIFactory1), f.vput());
         Com<IDXGIAdapter1> a; bool found = false;
         for (int i = 0; f->EnumAdapters1(i, a.put()) == S_OK; i++) { DXGI_ADAPTER_DESC1 d; a->GetDesc1(&d); if (d.VendorId == 0x10DE) { found = true; break; } }
         if (!found) { fail(L"Placa NVIDIA não encontrada."); return false; }
-        HRESULT r = D3D11CreateDevice(a, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, ndev.put(), nullptr, nullptr);
+        HRESULT r = D3D11CreateDevice(a, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, nullptr, 0, D3D11_SDK_VERSION, ndev.put(), nullptr, nullptr);
         if (FAILED(r)) { fail(L"Não foi possível abrir a RTX."); return false; }
         yieldGpu(ndev);
         nvdll = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -169,25 +167,26 @@ struct Engine {
         NVENCSTATUS s = nv.nvEncOpenEncodeSessionEx(&op, &enc);
         if (s) { fail(fmtw(L"A RTX recusou abrir o codificador (erro %d).", s)); return false; }
         NV_ENC_PRESET_CONFIG pc{}; pc.version = NV_ENC_PRESET_CONFIG_VER; pc.presetCfg.version = NV_ENC_CONFIG_VER;
-        nv.nvEncGetEncodePresetConfigEx(enc, NV_ENC_CODEC_H264_GUID, cfg.fps > 60 ? NV_ENC_PRESET_P1_GUID : NV_ENC_PRESET_P2_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY, &pc);
+        nv.nvEncGetEncodePresetConfigEx(enc, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY, &pc);
         NV_ENC_CONFIG& c = pc.presetCfg;
         c.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID; c.gopLength = NVENC_INFINITE_GOPLENGTH; c.frameIntervalP = 1;   // sem quadros B
         auto& rc = c.rcParams; rc.rateControlMode = NV_ENC_PARAMS_RC_VBR; rc.averageBitRate = cfg.mbps * 1000000;
         rc.maxBitRate = rc.averageBitRate + rc.averageBitRate / 2; rc.vbvBufferSize = rc.maxBitRate; rc.vbvInitialDelay = 0;
-        rc.enableAQ = 1; rc.enableLookahead = 0; rc.enableTemporalAQ = 0; rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;   // nada que use CUDA (roubaria do jogo)
-        auto& h = c.encodeCodecConfig.h264Config; h.idrPeriod = NVENC_INFINITE_GOPLENGTH; h.repeatSPSPPS = 0; h.outputAUD = 0;
+        // AQ, lookahead e segunda passada rodam no motor 3D da RTX, o mesmo do jogo. So' o AQ custava 7 ms por quadro
+        // (15% no 1% pior a 144). Sem ele: motor 3D em zero e a mesma imagem (53 contra 54 dB, com 25% menos bits).
+        rc.enableAQ = rc.enableTemporalAQ = rc.enableLookahead = 0; rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+        rc.enableMinQP = 1; rc.minQP = {14, 14, 14};         // abaixo disso so' gasta disco: 34% menos bits em imagem de jogo, ainda a 51 dB
+        auto& h = c.encodeCodecConfig.h264Config; h.idrPeriod = NVENC_INFINITE_GOPLENGTH; h.repeatSPSPPS = 0; h.outputAUD = 0; h.maxNumRefFrames = 1;
         auto& vui = h.h264VUIParameters; vui.videoSignalTypePresentFlag = 1; vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED; vui.colourDescriptionPresentFlag = 1;
         vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709; vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709; vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-        NV_ENC_INITIALIZE_PARAMS ip{}; ip.version = NV_ENC_INITIALIZE_PARAMS_VER; ip.encodeGUID = NV_ENC_CODEC_H264_GUID; ip.presetGUID = cfg.fps > 60 ? NV_ENC_PRESET_P1_GUID : NV_ENC_PRESET_P2_GUID;
+        NV_ENC_INITIALIZE_PARAMS ip{}; ip.version = NV_ENC_INITIALIZE_PARAMS_VER; ip.encodeGUID = NV_ENC_CODEC_H264_GUID; ip.presetGUID = NV_ENC_PRESET_P1_GUID;
         ip.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY; ip.encodeWidth = ip.darWidth = W; ip.encodeHeight = ip.darHeight = H;
         ip.frameRateNum = cfg.fps; ip.frameRateDen = 1; ip.enablePTD = 1; ip.encodeConfig = &c;
         if ((s = nv.nvEncInitializeEncoder(enc, &ip))) { fail(fmtw(L"Falha ao iniciar o NVENC (erro %d).", s)); return false; }
-        for (int i = 0; i < NBUF; i++) {
-            NV_ENC_CREATE_INPUT_BUFFER ib{}; ib.version = NV_ENC_CREATE_INPUT_BUFFER_VER; ib.width = W; ib.height = H; ib.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
-            NV_ENC_CREATE_BITSTREAM_BUFFER bb{}; bb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-            if (nv.nvEncCreateInputBuffer(enc, &ib) || nv.nvEncCreateBitstreamBuffer(enc, &bb)) { fail(L"Sem memória de vídeo para o NVENC."); return false; }
-            in[i] = ib.inputBuffer; bs[i] = bb.bitstreamBuffer;
-        }
+        NV_ENC_CREATE_INPUT_BUFFER ib{}; ib.version = NV_ENC_CREATE_INPUT_BUFFER_VER; ib.width = W; ib.height = H; ib.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
+        NV_ENC_CREATE_BITSTREAM_BUFFER bb{}; bb.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        if (nv.nvEncCreateInputBuffer(enc, &ib) || nv.nvEncCreateBitstreamBuffer(enc, &bb)) { fail(L"Sem memória de vídeo para o NVENC."); return false; }
+        in = ib.inputBuffer; bs = bb.bitstreamBuffer;        // um de cada basta: o quadro anterior sempre termina antes do proximo
         uint8_t hdr[512]; uint32_t n = 0; NV_ENC_SEQUENCE_PARAM_PAYLOAD sp{}; sp.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
         sp.inBufferSize = sizeof hdr; sp.spsppsBuffer = hdr; sp.outSPSPPSPayloadSize = &n;
         if (nv.nvEncGetSequenceParams(enc, &sp)) { fail(L"NVENC não devolveu os cabeçalhos do vídeo."); return false; }
@@ -196,7 +195,7 @@ struct Engine {
     }
     void closeEncoder() {
         if (enc) {
-            for (int i = 0; i < NBUF; i++) { if (in[i]) nv.nvEncDestroyInputBuffer(enc, in[i]); if (bs[i]) nv.nvEncDestroyBitstreamBuffer(enc, bs[i]); }
+            if (in) nv.nvEncDestroyInputBuffer(enc, in); if (bs) nv.nvEncDestroyBitstreamBuffer(enc, bs);
             nv.nvEncDestroyEncoder(enc); enc = nullptr;
         }
         ndev.reset(); if (nvdll) FreeLibrary(nvdll); nvdll = nullptr;
@@ -235,14 +234,14 @@ struct Engine {
             }
         }
     }
-    void drawCursor(uint8_t* Y, uint8_t* UV, uint32_t pitch) {
+    void drawCursor(const uint8_t* sy, uint8_t* Y, uint8_t* UV, uint32_t pitch) {
         if (!cur.visible || !cur.w || !srcW) return;
-        const uint8_t* sy = (uint8_t*)map.pData; const uint8_t* su = sy + map.RowPitch * H;
-        double k = (double)(dst.right - dst.left) / srcW;
-        int x0 = dst.left + (int)floor(cur.x * k), y0 = dst.top + (int)floor(cur.y * k), w = (int)(cur.w * k + .5), h = (int)(cur.h * k + .5);
+        const uint8_t* su = sy + P * H;
+        double k = (double)W / srcW, v = (double)H / srcH;
+        int x0 = (int)floor(cur.x * k), y0 = (int)floor(cur.y * v), w = (int)(cur.w * k + .5), h = (int)(cur.h * v + .5);
         for (int y = std::max(0, y0); y < std::min(H, y0 + h); y++) for (int x = std::max(0, x0); x < std::min(W, x0 + w); x++) {
-            int i = std::min(cur.h - 1, (int)((y - y0) / k)) * cur.w + std::min(cur.w - 1, (int)((x - x0) / k));
-            uint32_t p = cur.px[i]; int a = p >> 24, s = sy[y * map.RowPitch + x];
+            int i = std::min(cur.h - 1, (int)((y - y0) / v)) * cur.w + std::min(cur.w - 1, (int)((x - x0) / k));
+            uint32_t p = cur.px[i]; int a = p >> 24, s = sy[y * P + x];
             if (cur.inv[i]) { Y[y * pitch + x] = (uint8_t)std::min(235, std::max(16, 251 - s)); continue; }
             if (!a) continue;
             int r = p >> 16 & 255, g = p >> 8 & 255, b = p & 255;
@@ -250,126 +249,127 @@ struct Engine {
             Y[y * pitch + x] = (uint8_t)((yy * a + s * (255 - a)) / 255);
             if (!(x & 1) && !(y & 1)) {
                 int u = 128 + (-26 * r - 86 * g + 112 * b) / 256, v = 128 + (112 * r - 102 * g - 10 * b) / 256;
-                size_t so = (y / 2) * map.RowPitch + x, d = (y / 2) * pitch + x;
+                size_t so = (y / 2) * P + x, d = (y / 2) * pitch + x;
                 UV[d] = (uint8_t)((u * a + su[so] * (255 - a)) / 255); UV[d + 1] = (uint8_t)((v * a + su[so + 1] * (255 - a)) / 255);
             }
         }
     }
 
-    // ---------------- thread de captura ----------------
-    // 1 = quadro novo, 0 = nada mudou, -1 = captura perdida
-    // O quadro e' solto assim que foi copiado: enquanto esta' preso o Windows nao entrega outro, e metade do video sairia repetida.
-    void letGo() { if (held) { dup->ReleaseFrame(); held = false; } }
-    int grab() { int r = grabFrame(); letGo(); return r; }
-    int grabFrame() {
-        DXGI_OUTDUPL_FRAME_INFO fi{}; Com<IDXGIResource> res; bool moved = false; int64_t end = now100() + std::min(40000, 5000000 / cfg.fps);
-        for (;;) {                                           // so' o mouse andou: anota e continua esperando a imagem
-            int64_t left = end - now100(); HRESULT r = dup->AcquireNextFrame(left > 0 ? (UINT)((left + 9999) / 10000) : 0, &fi, res.put());
-            if (r == DXGI_ERROR_WAIT_TIMEOUT) return moved;
-            if (FAILED(r)) return -1;
-            held = true; bool before = cur.visible; int px = cur.x, py = cur.y; readCursor(fi);
-            moved |= fi.PointerShapeBufferSize || before != cur.visible || (cur.visible && (px != cur.x || py != cur.y));
-            if (fi.LastPresentTime.QuadPart || !mapped) break;
-            res.reset(); letGo(); if (left <= 0) return moved;
+    // ---------------- thread de video ----------------
+    // Um passo por quadro: recolhe o que o NVENC terminou, manda a imagem convertida no passo anterior e pega a proxima.
+    // Cada GPU tem um intervalo inteiro para fazer a sua parte, entao a thread nunca fica parada esperando por elas.
+    bool convert(IDXGIResource* res) {
+        Com<ID3D11Texture2D> tex; Com<ID3D11ShaderResourceView> sv; if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), tex.vput()))) return false;
+        D3D11_TEXTURE2D_DESC td; tex->GetDesc(&td); if (td.Width != (UINT)srcW || td.Height != (UINT)srcH) { logf("imagem %ux%u (formato %d) -> video %dx%d", td.Width, td.Height, td.Format, W, H); srcW = td.Width; srcH = td.Height; copy.reset(); }
+        if (FAILED(dev->CreateShaderResourceView(tex, nullptr, sv.put()))) {   // GPU que nao deixa ler a imagem direto
+            if (!copy) { td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.MiscFlags = td.CPUAccessFlags = 0; td.Usage = D3D11_USAGE_DEFAULT; if (FAILED(dev->CreateTexture2D(&td, nullptr, copy.put()))) return false; }
+            ctx->CopyResource(copy, tex); if (FAILED(dev->CreateShaderResourceView(copy, nullptr, sv.put()))) return false;
         }
-        Com<ID3D11Texture2D> tex; if (FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), tex.vput()))) return -1;
-        D3D11_TEXTURE2D_DESC td; tex->GetDesc(&td);
-        if (!initVp(td.Width, td.Height)) { logf("video processor falhou"); return -1; }
-        if (!copyTex) { td.BindFlags = D3D11_BIND_RENDER_TARGET; td.MiscFlags = 0; td.CPUAccessFlags = 0; td.Usage = D3D11_USAGE_DEFAULT; if (FAILED(dev->CreateTexture2D(&td, nullptr, copyTex.put()))) return -1; }
-        ctx->CopyResource(copyTex, tex); ctx->Flush(); tex.reset(); res.reset(); letGo();   // copia e solta ja': com a imagem presa o jogo trava (medido: 265 -> 174 fps)
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id{}; id.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D; Com<ID3D11VideoProcessorInputView> iv;
-        if (FAILED(vdev->CreateVideoProcessorInputView(copyTex, vpe, &id, iv.put()))) return -1;
-        D3D11_VIDEO_PROCESSOR_STREAM st{}; st.Enable = TRUE; st.pInputSurface = iv;
-        unmap();
-        if (FAILED(vctx->VideoProcessorBlt(vp, vout, 0, 1, &st))) return -1;
-        ctx->CopyResource(stage, nv12);
-        if (FAILED(ctx->Map(stage, 0, D3D11_MAP_READ, 0, &map))) return -1;
-        mapped = true; return 1;
+        // A saida precisa ser ligada e desligada a cada quadro: se ficar ligada, a CPU le para sempre o primeiro (medido na Intel).
+        ID3D11ShaderResourceView* noS = nullptr; ID3D11UnorderedAccessView* noU = nullptr; ctx->CSSetShaderResources(0, 1, &sv.p); ctx->CSSetUnorderedAccessViews(0, 1, &uv.p, nullptr);
+        ctx->Dispatch((P / 8 + 7) / 8, (H / 2 + 15) / 16, 1); ctx->CSSetShaderResources(0, 1, &noS); ctx->CSSetUnorderedAccessViews(0, 1, &noU, nullptr);
+        if (rd.p != nv12.p) ctx->CopyResource(rd, nv12); ctx->Flush(); return have = true;
     }
-    bool upload(int i, int64_t pts) {
-        NV_ENC_LOCK_INPUT_BUFFER l{}; l.version = NV_ENC_LOCK_INPUT_BUFFER_VER; l.inputBuffer = in[i];
-        if (nv.nvEncLockInputBuffer(enc, &l)) return false;
-        uint8_t* d = (uint8_t*)l.bufferDataPtr; const uint8_t* s = (uint8_t*)map.pData; uint8_t* uv = d + l.pitch * H;
-        if (l.pitch == map.RowPitch) memcpy(d, s, (size_t)l.pitch * (H + H / 2));
-        else for (int y = 0; y < H + H / 2; y++) memcpy(d + (size_t)y * l.pitch, s + (size_t)y * map.RowPitch, W);
-        drawCursor(d, uv, l.pitch);
+    // 2 = imagem nova, 1 = so' o mouse mudou, 0 = nada em t (100 ns), -1 = captura perdida.
+    // A imagem e' devolvida na hora: enquanto fica presa, o jogo em tela cheia trava esperando por ela.
+    int grab(int64_t t) {
+        int64_t end = now100() + t; bool moved = false;
+        for (;;) {
+            int64_t left = end - now100(); DXGI_OUTDUPL_FRAME_INFO fi{}; Com<IDXGIResource> res; HRESULT r = dup->AcquireNextFrame(left > 0 ? (UINT)((left + 9999) / 10000) : 0, &fi, res.put());
+            if (r == DXGI_ERROR_WAIT_TIMEOUT) return moved; if (FAILED(r)) return -1;
+            bool seen = cur.visible, img = fi.LastPresentTime.QuadPart || !have; int px = cur.x, py = cur.y; readCursor(fi); moved |= fi.PointerShapeBufferSize || seen != cur.visible || (cur.visible && (px != cur.x || py != cur.y));
+            bool ok = !img || convert(res); res.reset(); dup->ReleaseFrame(); wakes++; if (!ok) return -1; if (img) return 2;
+            if (left <= 0) return moved; if (moved) end = std::min(end, now100() + std::min<int64_t>(40000, 5000000 / cfg.fps));   // o mouse avisa antes da imagem: espera um pouco por ela
+        }
+    }
+    bool upload(const uint8_t* s, int64_t pts) {
+        NV_ENC_LOCK_INPUT_BUFFER l{}; l.version = NV_ENC_LOCK_INPUT_BUFFER_VER; l.inputBuffer = in; if (nv.nvEncLockInputBuffer(enc, &l)) return false;
+        uint8_t* d = (uint8_t*)l.bufferDataPtr; if (l.pitch == P) memcpy(d, s, (size_t)P * (H + H / 2)); else for (int y = 0; y < H + H / 2; y++) memcpy(d + (size_t)y * l.pitch, s + (size_t)y * P, W);
+        drawCursor(s, d, d + l.pitch * H, l.pitch);
         if (g_syncTest) for (int y = 0; y < 100; y++) memset(d + (size_t)y * l.pitch, pts % 10000000 < 1000000 ? 235 : 16, 200);
-        nv.nvEncUnlockInputBuffer(enc, in[i]); return true;
+        nv.nvEncUnlockInputBuffer(enc, in); return true;
     }
-    void capture() {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);   // sem MMCSS: a captura nao passa na frente do jogo
-        HANDLE tm = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        int64_t n = 0, lastKey = -1000000000, lastChange = 0, retryAt = 0, lastPts = -1; int slot = 0, last = -1; uint32_t idx = 0; bool dirty = false;
-        while (!quit) {
-            int64_t due = t0 + n * 10000000 / cfg.fps, now = now100();
-            if (due > now) { LARGE_INTEGER d; d.QuadPart = now - due; SetWaitableTimer(tm, &d, 0, nullptr, nullptr, FALSE); WaitForSingleObject(tm, 100); }
-            else if (now - due > 10000000 / cfg.fps) { int64_t m = (now - t0) * cfg.fps / 10000000; late += m - n; n = m; }
-            int64_t pts = n * 10000000 / cfg.fps; n++;
-            if (!dup) {                                      // tela bloqueada, UAC, troca de resolucao...
-                if (now100() < retryAt) continue;
-                retryAt = now100() + 2500000;
-                if (!dev && !initCapture()) { dropCapture(); continue; }
-                HRESULT r = out->DuplicateOutput(dev, dup.put());
-                if (FAILED(r)) { if (r != E_ACCESSDENIED) logf("DuplicateOutput: %08lx", r); dropCapture(); continue; }
-            }
-            int g = grab();
-            if (g < 0) { dropCapture(); retryAt = 0; continue; }
-            if (g) { dirty = true; lastChange = pts; }
-            if (!mapped) continue;
-            // Tela parada: 15 quadros/s bastam, a GPU quase nao trabalha.
-            bool key = forceKey.exchange(false) || pts - lastKey >= 20000000;
-            if (g_syncTest) dirty = true;
-            if (!dirty && !key && pts - lastChange > 5000000 && pts - lastPts < 666000) continue;
-            { std::unique_lock<std::mutex> l(qm);
-              if (!qcv.wait_for(l, std::chrono::milliseconds(200), [&] { return (!busy[slot] && (!(dirty || last < 0) || !inUse[slot])) || quit; })) { late++; if (key) forceKey = true; continue; }
-              if (quit) break; }
-            if (dirty || last < 0) { if (!upload(slot, pts)) { fail(L"A RTX parou de responder."); break; } last = slot; dirty = false; }
-            NV_ENC_PIC_PARAMS p{}; p.version = NV_ENC_PIC_PARAMS_VER; p.inputBuffer = in[last]; p.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12;
-            p.inputWidth = W; p.inputHeight = H; p.inputPitch = W; p.outputBitstream = bs[slot]; p.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-            p.inputTimeStamp = pts; p.frameIdx = idx++; if (key) { p.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR; lastKey = pts; }
-            NVENCSTATUS s = nv.nvEncEncodePicture(enc, &p);
-            if (s) { fail(fmtw(L"O NVENC parou (erro %d).", s)); break; }
-            lastPts = pts; frames++;
-            { std::lock_guard<std::mutex> l(qm); busy[slot] = true; inUse[last]++; work.push_back({slot, pts, false, last}); }
-            qcv.notify_all(); slot = (slot + 1) % NBUF;
-            if (slot == last) dirty = true;                  // nao reutiliza o buffer que vai ser sobrescrito
+    bool send(int64_t pts, bool fresh) {                     // fresh = imagem nova; senao repete a que ja' esta' na RTX
+        if (fresh) {
+            D3D11_MAPPED_SUBRESOURCE m; if (FAILED(ctx->Map(rd, 0, D3D11_MAP_READ, 0, &m))) { dropCapture(); return true; }
+            bool ok = upload((uint8_t*)m.pData, pts); ctx->Unmap(rd, 0); if (!ok) { fail(L"A RTX parou de responder."); return false; }
         }
-        { std::lock_guard<std::mutex> l(qm); work.push_back({0, 0, true, 0}); } qcv.notify_all();
-        if (g_syncTest) logf("cpu captura %.2f s", cpu());
-        dropCapture(); CloseHandle(tm); CoUninitialize();
+        bool key = forceKey.exchange(false) || pts - lastKey >= GOP;
+        NV_ENC_PIC_PARAMS p{}; p.version = NV_ENC_PIC_PARAMS_VER; p.inputBuffer = in; p.bufferFmt = NV_ENC_BUFFER_FORMAT_NV12; p.inputWidth = W; p.inputHeight = H; p.inputPitch = W; p.outputBitstream = bs;
+        p.pictureStruct = NV_ENC_PIC_STRUCT_FRAME; p.inputTimeStamp = pts; p.frameIdx = idx++; if (key) { p.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR; lastKey = pts; }
+        if (NVENCSTATUS s = nv.nvEncEncodePicture(enc, &p)) { fail(fmtw(L"O NVENC parou (erro %d).", s)); return false; }
+        sent = true; sentPts = lastPts = pts; frames++; return true;
+    }
+    void collect() {                                         // guarda o quadro que o NVENC terminou
+        if (!sent) return; sent = false; NV_ENC_LOCK_BITSTREAM lb{}; lb.version = NV_ENC_LOCK_BITSTREAM_VER; lb.outputBitstream = bs; if (nv.nvEncLockBitstream(enc, &lb)) return;
+        au.clear(); nals((uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes, [&](const uint8_t* p, size_t n) {
+            int t = p[0] & 31; if (t >= 7 && t <= 9) return; uint8_t h[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n}; au.insert(au.end(), h, h + 4); au.insert(au.end(), p, p + n); });
+        bool key = lb.pictureType == NV_ENC_PIC_TYPE_IDR; nv.nvEncUnlockBitstream(enc, bs); store(vq, au.data(), (uint32_t)au.size(), sentPts, key, true);
+    }
+    void takeShot() {                                        // miniatura para o aviso: sai daqui, sem o Windows abrir e decodificar o clipe
+        D3D11_MAPPED_SUBRESOURCE m; if (FAILED(ctx->Map(rd, 0, D3D11_MAP_READ, 0, &m))) return; auto *y = (const uint8_t*)m.pData, *c = y + P * H; EngineShot s; s.w = 270; s.h = std::max(2, s.w * H / W); s.px.resize(s.w * s.h);
+        for (int j = 0; j < s.h; j++) for (int i = 0; i < s.w; i++) {
+            int l = -256, u = -2048, v = -2048; for (int k = 0; k < 16; k++) { int px = (i * 4 + k % 4) * W / (s.w * 4), py = (j * 4 + k / 4) * H / (s.h * 4); auto* q = c + py / 2 * P + (px & ~1); l += y[py * P + px]; u += q[0]; v += q[1]; }
+            auto b = [](int x) { return (uint32_t)std::max(0, std::min(255, x >> 12)); }; l *= 298; s.px[j * s.w + i] = b(l + 459 * v) << 16 | b(l - 55 * u - 136 * v) << 8 | b(l + 541 * u); }
+        ctx->Unmap(rd, 0); std::lock_guard<std::mutex> g(shotM); shot = std::move(s);
+    }
+    void waitShot() { for (int i = 0; i < 35 && wantShot && !quit; i++) Sleep(20); }
+    void video() {
+        SetThreadDescription(GetCurrentThread(), L"video"); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);   // sem MMCSS: nao passa na frente do jogo
+        HANDLE tm = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        auto at = [&](int64_t s) { return s * 10000000 / cfg.fps; }; auto slotNow = [&] { return rel() * cfg.fps / 10000000; }; int64_t slot = -1, pts = 0; bool fresh = false;
+        while (!quit) {
+            int64_t wait = at(slot + 1) - rel(); if (wait > 0) { LARGE_INTEGER d; d.QuadPart = -wait; SetWaitableTimer(tm, &d, 0, nullptr, nullptr, FALSE); WaitForSingleObject(tm, 100); }
+            collect(); if (fresh) { fresh = false; if (!send(pts, true)) break; }
+            if (wantShot && have) { takeShot(); wantShot = false; }
+            if (!dup) { bool ok = openDup(); if (!ok) WaitForSingleObject(evQuit, 100); slot = std::max(slot, slotNow()); if (!ok) continue; }
+            int64_t s = slotNow(); if (s > slot + 1) late += s - slot - 1;
+            // Sem novidade na tela a thread dorme aqui: so' acorda quando algo muda ou para o quadro de manutencao.
+            int64_t idle = g_syncTest ? 0 : sent ? at(1) : std::max<int64_t>(0, lastPts + KEEP - rel()); int g = grab(idle);
+            if (g < 0) { dup.reset(); retryAt = have ? 0 : now100() + 2500000; have = false; continue; }   // perdeu a tela: reabre ja'; nem chegou a abrir direito: espera
+            s = std::max(slot + 1, slotNow());
+            if (g || (g_syncTest && have)) { slot = s; pts = at(s); fresh = true; }
+            else if (have && at(s) - lastPts >= KEEP) { slot = s; collect(); if (!send(at(s), false)) break; }
+            else slot = s - 1;                               // nada mudou: tempo parado nao conta como atraso
+        }
+        collect(); if (g_syncTest) logf("cpu video %.2f s, %llu capturas", cpu(), (unsigned long long)wakes);
+        dropCapture(); CloseHandle(tm);
     }
 
-    // ---------------- saida do NVENC ----------------
+    // ---------------- guarda no replay e na gravacao ----------------
     void store(std::deque<Pkt>& q, const uint8_t* d, uint32_t n, int64_t pts, bool key, bool video) {
-        std::shared_ptr<Recorder> r;
+        std::shared_ptr<Recorder> r; bool wake = false; if (!n) return;
         { std::lock_guard<std::mutex> l(rm);
-          if (ring.cap) {
-              if (ring.io(ring.head, (void*)d, n, true)) { q.push_back({pts, ring.head, n, key}); ring.head += n; }
-              uint64_t low = ring.head > ring.cap ? ring.head - ring.cap : 0; int64_t old = pts - (cfg.replaySec + 4) * 10000000LL;
+          if (ring.blocks) {
+              if (video && key) skip = false;
+              if (!video || !skip) { uint64_t at = ring.head; if (ring.put(d, n, wake)) q.push_back({pts, at, n, key}); else if (video) skip = forceKey = true; }   // disco travado: recomeca no proximo quadro-chave
+              uint64_t low = ring.low(); int64_t old = pts - (cfg.replaySec + 4) * 10000000LL;
               for (auto* k : {&vq, &aq}) while (!k->empty() && (k->front().off < low || k->front().pts < old)) k->pop_front();
           }
           r = rec; }
+        if (wake) dcv.notify_one();
         if (r) r->push(d, n, pts, key, video);
     }
-    void output() {
-        std::vector<uint8_t> au;
+    void disk() {
+        background(L"disco"); std::unique_lock<std::mutex> l(rm); bool bad = false;
         for (;;) {
-            Job j; { std::unique_lock<std::mutex> l(qm); qcv.wait(l, [&] { return !work.empty(); }); j = work.front(); work.pop_front(); }
-            if (j.stop) { if (g_syncTest) logf("cpu saida %.2f s", cpu()); break; }
-            NV_ENC_LOCK_BITSTREAM lb{}; lb.version = NV_ENC_LOCK_BITSTREAM_VER; lb.outputBitstream = bs[j.i];
-            if (!nv.nvEncLockBitstream(enc, &lb)) {
-                au.clear();
-                nals((uint8_t*)lb.bitstreamBufferPtr, lb.bitstreamSizeInBytes, [&](const uint8_t* p, size_t n) {
-                    int t = p[0] & 31; if (t == 7 || t == 8 || t == 9) return;
-                    uint8_t h[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n}; au.insert(au.end(), h, h + 4); au.insert(au.end(), p, p + n); });
-                bool key = lb.pictureType == NV_ENC_PIC_TYPE_IDR;
-                nv.nvEncUnlockBitstream(enc, bs[j.i]);
-                store(vq, au.data(), (uint32_t)au.size(), j.pts, key, true);
-            }
-            { std::lock_guard<std::mutex> l(qm); busy[j.i] = false; inUse[j.src]--; } qcv.notify_all();
+            dcv.wait(l, [&] { return diskQuit || !ring.full.empty(); }); if (diskQuit) return;
+            Ring::B b = ring.full.front(); l.unlock(); bool ok = ring.write(b); if (!ok && !bad) { bad = true; fail(L"O disco não aceitou o replay. Confira o espaço livre."); } l.lock();
+            ring.full.pop_front(); ring.give(b.p);           // so' sai da lista depois de gravado: ate' la' o clipe le da memoria
         }
     }
+    struct Reader {                                          // le o replay na ordem em que foi gravado, um bloco por vez
+        Engine& e; HANDLE h; uint8_t* b = ioPages(); uint64_t id = UINT64_MAX;
+        Reader(Engine& x) : e(x) { h = CreateFileW(e.ring.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr); lowIo(h); }
+        ~Reader() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); if (b) VirtualFree(b, 0, MEM_RELEASE); }
+        bool block(uint64_t k) {
+            if (k == id) return true; if (!b) return false; id = UINT64_MAX;
+            { std::lock_guard<std::mutex> l(e.rm); auto& r = e.ring; const uint8_t* m = r.cur.p && r.cur.id == k ? r.cur.p : nullptr; for (auto& x : r.full) if (x.id == k) m = x.p; if (m) { memcpy(b, m, BLK); id = k; return true; } if (r.gone(k)) return false; }
+            if (!ioAt(h, false, b, BLK, k % e.ring.blocks * BLK)) return false;
+            std::lock_guard<std::mutex> l(e.rm); if (e.ring.gone(k)) return false; id = k; return true;
+        }
+        bool get(const Pkt& p, std::vector<uint8_t>& o) { o.resize(p.size); uint64_t off = p.off; for (uint32_t i = 0; i < p.size;) { if (!block(off / BLK)) return false; uint32_t at = off % BLK, k = std::min<uint32_t>(p.size - i, BLK - at); memcpy(&o[i], b + at, k); i += k; off += k; } return true; }
+    };
 
     // ---------------- audio ----------------
     struct Src {
@@ -387,7 +387,7 @@ struct Engine {
         }
     };
     static float limit(float v) { float a = fabsf(v); if (a <= .85f) return v; a = .85f + .15f * tanhf((a - .85f) / .15f); return v < 0 ? -a : a; }   // volume acima de 100% satura suave, sem estourar
-    static const int MIX = RATE * 4;
+    static const int MIX = RATE * 2;
     void pull(Src& s, std::vector<float>& mix, int64_t enc0, float gain) {
         while (s.cap) {
             BYTE* d; UINT32 n; DWORD fl; UINT64 qpc; HRESULT r = s.cap->GetBuffer(&d, &n, &fl, nullptr, &qpc);
@@ -403,7 +403,7 @@ struct Engine {
         }
     }
     void audio() {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        background(L"audio"); CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
         Com<IMMDeviceEnumerator> en; CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), en.vput());
         static const GUID kAac = {0x93AF0C51, 0x2275, 0x45d2, {0xA3, 0x5B, 0xF2, 0xBA, 0x21, 0xCA, 0xED, 0x00}};
@@ -417,8 +417,7 @@ struct Engine {
         Com<IMFSample> si, so; Com<IMFMediaBuffer> bi, bo; MFCreateMemoryBuffer(4096, bi.put()); MFCreateMemoryBuffer(8192, bo.put());
         MFCreateSample(si.put()); si->AddBuffer(bi); MFCreateSample(so.put()); so->AddBuffer(bo); bi->SetCurrentLength(4096);
         std::vector<float> mix(MIX * 2); Src s, m; int64_t pos = 0, outN = 0, check = 0;
-        while (!quit) {
-            Sleep(40);
+        while (WaitForSingleObject(evQuit, 200) == WAIT_TIMEOUT) {   // o Windows guarda 1 s de som; 5 leituras por segundo sobram
             if (now100() > check) {                          // a cada 2 s: dispositivo padrao mudou?
                 check = now100() + 20000000;
                 for (int k = 0; k < 2; k++) {
@@ -458,26 +457,25 @@ struct Engine {
         if (!findOutputSize()) { fail(L"Nenhuma tela encontrada."); return false; }
         if (!initEncoder()) return false;
         if (cfg.replayOn) {
-            uint64_t cap = (uint64_t)(cfg.replaySec + 4) * (cfg.mbps * 1100000ull + 200000) / 8 + (32u << 20);
-            if (!ring.open(cap)) { ring.cap = 0; fail(L"Não foi possível criar o buffer de replay no disco."); return false; }
+            if (!ring.open((uint64_t)(cfg.replaySec + 4) * (cfg.mbps * 1100000ull + 200000) / 8 + (32u << 20))) { fail(L"Não foi possível criar o buffer de replay no disco. Confira o espaço livre."); return false; }
         }
         setAudio(cfg); t0 = now100(); up = true;
-        tOut = std::thread([this] { output(); }); tCap = std::thread([this] { capture(); }); tAud = std::thread([this] { audio(); });
+        tVid = std::thread([this] { video(); }); tAud = std::thread([this] { audio(); }); if (ring.blocks) tDisk = std::thread([this] { disk(); });
         logf("motor ligado: %dx%d @%d, %d Mbps, replay %d s", W, H, cfg.fps, cfg.mbps, cfg.replayOn ? cfg.replaySec : 0);
         return true;
     }
     bool findOutputSize() {
         Com<IDXGIAdapter1> a; if (!findOutput(a)) return false;
         DXGI_OUTPUT_DESC d; out->GetDesc(&d); W = (d.DesktopCoordinates.right - d.DesktopCoordinates.left) & ~1; H = (d.DesktopCoordinates.bottom - d.DesktopCoordinates.top) & ~1;
-        out.reset(); return W > 0 && H > 0;
+        // um jogo pode ter trocado a resolucao: o video usa sempre a da Area de Trabalho
+        DEVMODEW m{}; m.dmSize = sizeof m; if (EnumDisplaySettingsW(d.DeviceName, ENUM_REGISTRY_SETTINGS, &m) && m.dmPelsWidth >= 640 && m.dmPelsHeight >= 480) { W = m.dmPelsWidth & ~1; H = m.dmPelsHeight & ~1; }
+        P = (W + 15) & ~15; out.reset(); return W > 0 && H > 0;
     }
     void stop() {
         stopRecord();
         { std::lock_guard<std::mutex> l(jobsM); for (auto& j : jobs) if (j.joinable()) j.join(); jobs.clear(); }   // termina clipes em andamento
-        quit = true; qcv.notify_all();
-        if (tCap.joinable()) tCap.join();
-        if (tOut.joinable()) tOut.join();
-        if (tAud.joinable()) tAud.join();
+        quit = true; SetEvent(evQuit); { std::lock_guard<std::mutex> l(rm); diskQuit = true; } dcv.notify_all();
+        for (auto* t : {&tVid, &tDisk, &tAud}) if (t->joinable()) t->join();
         closeEncoder(); ring.close(); if (up) logf("motor desligado (%llu quadros, %llu atrasados)", (unsigned long long)frames, (unsigned long long)late);
         up = false; MFShutdown();
     }
@@ -486,31 +484,26 @@ struct Engine {
     void waitAudio(int64_t t) { for (int i = 0; i < 50 && audioPts < t && !quit; i++) Sleep(20); }
 
     bool saveClip(const std::wstring& path) {
-        if (!up || !ring.cap) return false;
+        if (!up || !ring.blocks) return false;
         int64_t end = rel();
         { std::lock_guard<std::mutex> l(rm); if (vq.empty()) return false; }
-        std::lock_guard<std::mutex> l(jobsM);
+        wantShot = true; std::lock_guard<std::mutex> l(jobsM);
         jobs.emplace_back([this, path, end] {
             waitAudio(end);
-            std::vector<Pkt> v, a; int64_t from = end - cfg.replaySec * 10000000LL;
+            struct It { Pkt p; bool video; }; std::vector<It> v; int64_t from = end - cfg.replaySec * 10000000LL, base = -1;
             { std::lock_guard<std::mutex> l(rm);
-              size_t k = 0; bool any = false;                // ultimo quadro-chave antes do inicio pedido (ou o primeiro que houver)
+              size_t k = 0, a = 0; bool any = false;         // ultimo quadro-chave antes do inicio pedido (ou o primeiro que houver)
               for (size_t i = 0; i < vq.size(); i++) if (vq[i].key && (!any || vq[i].pts <= from)) { k = i; any = true; }
-              if (any) for (size_t i = k; i < vq.size() && vq[i].pts <= end; i++) v.push_back(vq[i]);
-              if (!v.empty()) for (auto& p : aq) if (p.pts >= v[0].pts - 106666 && p.pts <= end) a.push_back(p); }
-            bool ok = !v.empty(); Mp4Writer w; std::vector<uint8_t> b;
-            if (ok) ok = w.open(path, W, H, cfg.fps, sps, pps, false);
-            bool opened = ok; size_t ai = 0; int64_t base = ok ? v[0].pts : 0;
-            auto rd = [&](const Pkt& p) { b.resize(p.size); std::lock_guard<std::mutex> l(rm); return p.off + ring.cap >= ring.head && ring.io(p.off, b.data(), p.size, false); };
-            for (size_t i = 0; ok && i < v.size(); i++) {
-                while (ok && ai < a.size() && a[ai].pts <= v[i].pts) { if ((ok = rd(a[ai]))) w.audio(b.data(), b.size()); ai++; }
-                if (ok && (ok = rd(v[i]))) w.video(b.data(), b.size(), v[i].pts - base, v[i].key);
-            }
-            while (ok && ai < a.size()) { if ((ok = rd(a[ai]))) w.audio(b.data(), b.size()); ai++; }
-            if (opened) ok = w.close() && ok;
+              if (any) { base = vq[k].pts; while (a < aq.size() && aq[a].pts < base - 106666) a++;
+                  while (k < vq.size() || a < aq.size()) {   // video e audio na ordem em que estao no disco: leitura corrida
+                      bool vid = a >= aq.size() || (k < vq.size() && vq[k].off < aq[a].off); const Pkt& p = vid ? vq[k++] : aq[a++]; if (p.pts <= end) v.push_back({p, vid}); } } }
+            background(L"clipe"); Mp4Writer w; std::vector<uint8_t> b; Reader rd(*this);
+            bool opened = !v.empty() && w.open(path, W, H, cfg.fps, sps, pps, false), ok = opened;
+            for (size_t i = 0; ok && i < v.size(); i++) { ok = rd.get(v[i].p, b); if (ok && v[i].video) w.video(b.data(), b.size(), v[i].p.pts - base, v[i].p.key); else if (ok) w.audio(b.data(), b.size()); }
+            if (opened) ok = w.close(end - base) && ok;
             if (!ok && opened) DeleteFileW(path.c_str());
             logf("clipe %s: %ls", ok ? "salvo" : "FALHOU", path.c_str());
-            if (ev.clipSaved) ev.clipSaved(ok, path);
+            waitShot(); if (ev.clipSaved) ev.clipSaved(ok, path);
         });
         return true;
     }
@@ -523,12 +516,12 @@ struct Engine {
     }
     void stopRecord() {
         std::shared_ptr<Recorder> r; { std::lock_guard<std::mutex> l(rm); r = rec; } if (!r) return;
-        int64_t end = rel(); { std::lock_guard<std::mutex> l(rm); r->stopAt = end; } waitAudio(end);
+        int64_t end = rel(); wantShot = true; { std::lock_guard<std::mutex> l(rm); r->stopAt = end; } waitAudio(end);
         { std::lock_guard<std::mutex> l(rm); rec.reset(); }
         { std::lock_guard<std::mutex> l(r->m); r->closing = true; } r->cv.notify_all(); r->th.join();
-        bool ok = r->mp4.close() && r->base >= 0; if (r->overflow) logf("gravacao: disco lento, houve cortes");
+        bool ok = r->mp4.close(end - r->base) && r->base >= 0; if (r->overflow) logf("gravacao: disco lento, houve cortes");
         logf("gravacao %s: %ls", ok ? "salva" : "FALHOU", r->path.c_str());
-        if (ev.recordStopped) ev.recordStopped(ok, r->path);
+        waitShot(); if (ev.recordStopped) ev.recordStopped(ok, r->path);
     }
 };
 std::unique_ptr<Engine> g; std::recursive_mutex gm;
@@ -546,10 +539,11 @@ void engineSetAudio(const Config& c) { std::lock_guard<std::recursive_mutex> l(g
 bool engineSaveClip(const std::wstring& p) { std::lock_guard<std::recursive_mutex> l(gm); return g && g->saveClip(p); }
 bool engineRecordStart(const std::wstring& p) { std::lock_guard<std::recursive_mutex> l(gm); return g && g->startRecord(p); }
 void engineRecordStop() { std::lock_guard<std::recursive_mutex> l(gm); if (g) g->stopRecord(); }
+EngineShot engineShot() { std::lock_guard<std::mutex> l(shotM); return std::move(shot); }
 EngineStats engineStats() {
     EngineStats s; std::unique_lock<std::recursive_mutex> l(gm, std::try_to_lock); if (!l || !g || !g->up) return s;
     std::lock_guard<std::mutex> k(g->rm); s.running = true; s.width = g->W; s.height = g->H; s.frames = g->frames; s.late = g->late;
-    if (!g->vq.empty()) { s.bufferedSec = std::min<double>(g->cfg.replaySec, (g->vq.back().pts - g->vq.front().pts) / 1e7); s.bufferMB = std::min(g->ring.head, g->ring.cap) / 1048576.0; }
+    if (!g->vq.empty()) { s.bufferedSec = std::min<double>(g->cfg.replaySec, (g->vq.back().pts - g->vq.front().pts) / 1e7); s.bufferMB = std::min(g->ring.head, g->ring.blocks * BLK) / 1048576.0; }
     if (g->rec) { s.recording = true; s.recordSec = (g->rel() - g->recStart) / 1e7; }
     return s;
 }

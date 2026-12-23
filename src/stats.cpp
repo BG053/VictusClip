@@ -54,7 +54,7 @@ void etwStart() {
     denied = r == ERROR_ACCESS_DENIED; if (r) { session = 0; logf("ETW: %lu", r); return; }
     enable(kDxgi, {42, 55}, 0); enable(kD3d9, {1}, 0); enable(kKrnl, {184}, 0x8000000);
     EVENT_TRACE_LOGFILEW lf{}; lf.LoggerName = (LPWSTR)kSession; lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP; lf.EventRecordCallback = onEvent;
-    trace = OpenTraceW(&lf); if (trace != INVALID_PROCESSTRACE_HANDLE) trc = std::thread([] { ProcessTrace(&trace, 1, nullptr, nullptr); });
+    trace = OpenTraceW(&lf); if (trace != INVALID_PROCESSTRACE_HANDLE) trc = std::thread([] { background(L"etw"); ProcessTrace(&trace, 1, nullptr, nullptr); });
 }
 void etwStop() {
     if (session) { Props x; props(x); ControlTraceW(session, nullptr, &x.p, EVENT_TRACE_CONTROL_STOP); session = 0; }
@@ -75,7 +75,7 @@ struct Nvml {
 };
 
 void loop() {
-    LARGE_INTEGER qf; QueryPerformanceFrequency(&qf); Nvml nv; nv.open(); etwStart();
+    background(L"estatisticas"); LARGE_INTEGER qf; QueryPerformanceFrequency(&qf); Nvml nv; nv.open(); etwStart();
     PDH_HQUERY q = nullptr; PDH_HCOUNTER cPerf = nullptr, cFreq = nullptr, cTemp = nullptr;
     if (!PdhOpenQueryW(nullptr, 0, &q)) { PdhAddEnglishCounterW(q, L"\\Processor Information(*)\\% Processor Performance", 0, &cPerf); PdhAddEnglishCounterW(q, L"\\Processor Information(*)\\Processor Frequency", 0, &cFreq); if (PdhAddEnglishCounterW(q, L"\\Thermal Zone Information(*)\\High Precision Temperature", 0, &cTemp)) cTemp = nullptr; PdhCollectQueryData(q); }
     typedef SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION Spi; SYSTEM_INFO si; GetSystemInfo(&si); std::vector<Spi> a(si.dwNumberOfProcessors), b(si.dwNumberOfProcessors); auto nq = (NTSTATUS(NTAPI*)(int, PVOID, ULONG, PULONG))GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");

@@ -26,6 +26,11 @@ inline int64_t now100() {                             // relogio QPC em unidades
     return c.QuadPart / f * 10000000 + c.QuadPart % f * 10000000 / f;
 }
 
+inline void background(const wchar_t* name) {           // tarefa sem pressa: nucleos economicos, em clock baixo
+    SetThreadDescription(GetCurrentThread(), name);
+    THREAD_POWER_THROTTLING_STATE s{}; s.Version = 1; s.ControlMask = s.StateMask = 1; SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &s, sizeof s);
+}
+
 struct Config {
     int replayOn = 1, replaySec = 150, mbps = 20, fps = 60;
     int sysAudio = 1, mic = 0, sysVol = 100, micVol = 100, monitor = 0;

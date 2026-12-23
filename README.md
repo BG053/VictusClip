@@ -41,7 +41,16 @@ Alguns coincidem com os do NVIDIA App. Com ele aberto, esses ficam ocupados; o V
 
 ## Consumo medido
 
-Victus 15 (i5-13420H, RTX 3050 6GB), 1080p60 com replay ligado, na área de trabalho, com o painel fechado e as estatísticas desligadas: cerca de 1,2% da CPU e 40 MB de RAM em uso no processo. O painel só ocupa memória enquanto está aberto (cerca de 230 MB); fechado, volta a zero. Em um teste que imita um jogo pesado, gravar custou cerca de 3% dos fps a 60 quadros/s e cerca de 4,5% a 144. Para jogar, prefira 60. O replay fica em um arquivo temporário, que o Windows mantém em cache e que some ao fechar o app.
+Victus 15 (i5-13420H, RTX 3050 6GB), replay ligado em 1080p a 60 quadros/s, tela em movimento, painel fechado e estatísticas desligadas:
+
+| | Uso |
+|---|---|
+| RAM do processo | 13 MB (17 MB contando o que é compartilhado com outros programas) |
+| CPU | 0,25% do total (a 144 quadros/s, cerca de 1%) |
+| RTX 3050 | codificador de vídeo, cópia da imagem e 19 MB de VRAM; nada no motor 3D, que é o do jogo |
+| GPU Intel | cerca de 4%, para converter a imagem |
+
+Em um teste que imita um jogo pesado em tela cheia, gravar custou no máximo 0,8% dos fps a 60 quadros/s e 1,2% a 144. O replay fica em um arquivo temporário no SSD, escrito em blocos de 1 MB e em prioridade baixa; some ao fechar o app. O painel só ocupa memória enquanto está aberto (cerca de 200 MB, do Edge embutido).
 
 ## Compilar
 

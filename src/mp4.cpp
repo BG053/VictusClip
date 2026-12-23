@@ -21,9 +21,10 @@ int64_t toV(int64_t t) { return (t * 9 + 500) / 1000; }   // 100 ns -> 1/90000 s
 
 bool Mp4Writer::open(const std::wstring& path, int w, int h, int fps, const std::vector<uint8_t>& sps,
                      const std::vector<uint8_t>& pps, bool fragmented) {
-    f_ = _wfopen(path.c_str(), L"wb");
-    if (!f_) return false;
-    setvbuf(f_, nullptr, _IOFBF, 1 << 20);
+    for (DWORD fl : {FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN})   // pasta de rede pode recusar o modo direto
+        if ((f_ = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | fl, nullptr)) != INVALID_HANDLE_VALUE) break;
+    if (f_ == INVALID_HANDLE_VALUE) return false;
+    lowIo(f_); b_ = ioPages(); if (!b_) { CloseHandle(f_); f_ = INVALID_HANDLE_VALUE; return false; }
     w_ = w; h_ = h; fps_ = fps; sps_ = sps; pps_ = pps; frag_ = fragmented;
     Box b; b.beg("ftyp"); b.s("isom"); b.u32(0x200); b.s("isomiso2iso6avc1mp41"); b.end();
     write(b.b.data(), b.b.size());
@@ -34,13 +35,20 @@ bool Mp4Writer::open(const std::wstring& path, int w, int h, int fps, const std:
     return !err_;
 }
 
-void Mp4Writer::write(const void* d, size_t n) {
-    if (n && fwrite(d, 1, n, f_) != n) err_ = true;
-    pos_ += n;
+void Mp4Writer::write(const void* p, size_t n) {
+    for (auto* d = (const uint8_t*)p; n;) {
+        uint32_t at = pos_ % BLK, k = (uint32_t)std::min<size_t>(n, BLK - at); memcpy(b_ + at, d, k); pos_ += k; d += k; n -= k;
+        if (at + k == BLK) { if (pos_ == BLK) memcpy(top_, b_, SECTOR); if (!ioAt(f_, true, b_ + done_, BLK - done_, pos_ - BLK + done_)) err_ = true; done_ = 0; }
+    }
+}
+void Mp4Writer::sync() {                                     // manda ao disco o que ja' ha' no bloco, completando o ultimo setor com zeros
+    uint32_t at = pos_ % BLK, up = (at + SECTOR - 1) / SECTOR * SECTOR; if (up == done_) return;
+    memset(b_ + at, 0, up - at); if (pos_ < BLK) memcpy(top_, b_, SECTOR);
+    if (!ioAt(f_, true, b_ + done_, up - done_, pos_ - at + done_)) err_ = true; done_ = at / SECTOR * SECTOR;
 }
 
 void Mp4Writer::video(const uint8_t* d, size_t n, int64_t pts, bool key) {
-    if (key && !pv_.empty() && pts - pv_[0].pts >= 9000000) flush(pts);
+    if (!pv_.empty() && (vbuf_.size() + n > BLK / 2 || pts - pv_[0].pts >= 10000000)) flush(pts);   // pedacos curtos: pouca RAM
     pv_.push_back({(uint32_t)n, pts, key});
     vbuf_.insert(vbuf_.end(), d, d + n);
 }
@@ -93,7 +101,7 @@ void Mp4Writer::flush(int64_t nextPts) {
         for (uint32_t s : pa_) { a_.size.push_back(s); a_.total += 1024; }
     }
     pv_.clear(); pa_.clear(); vbuf_.clear(); abuf_.clear();
-    if (frag_) fflush(f_);
+    if (frag_) sync();
 }
 
 std::vector<uint8_t> Mp4Writer::moov(bool init) {
@@ -152,18 +160,15 @@ std::vector<uint8_t> Mp4Writer::moov(bool init) {
     return b.b;
 }
 
-bool Mp4Writer::close() {
-    if (!f_) return false;
-    if (!pv_.empty() || !pa_.empty()) flush(pv_.empty() ? 0 : pv_.back().pts + 10000000 / fps_);
-    uint64_t at = pos_;
-    auto m = moov(false); write(m.data(), m.size());
-    if (fflush(f_)) err_ = true;
+bool Mp4Writer::close(int64_t end) {
+    if (f_ == INVALID_HANDLE_VALUE) return false;
+    if (!pv_.empty() || !pa_.empty()) flush(pv_.empty() ? 0 : std::max(end, pv_.back().pts + 10000000 / fps_));
+    uint64_t at = pos_; auto m = moov(false); write(m.data(), m.size()); sync();
     if (!err_) {                                             // so agora o arquivo "vira" MP4 comum
-        Box h; h.u32(1); h.s("mdat"); h.u64(at - holder_);
-        _fseeki64(f_, (int64_t)holder_, SEEK_SET);
-        if (fwrite(h.b.data(), 1, 16, f_) != 16) err_ = true;
+        Box h; h.u32(1); h.s("mdat"); h.u64(at - holder_); memcpy(b_, top_, SECTOR); memcpy(b_ + holder_, h.b.data(), 16);
+        FILE_END_OF_FILE_INFO e; e.EndOfFile.QuadPart = pos_;   // tira os zeros do ultimo setor
+        if (!ioAt(f_, true, b_, SECTOR, 0) || !SetFileInformationByHandle(f_, FileEndOfFileInfo, &e, sizeof e)) err_ = true;
     }
-    if (fclose(f_)) err_ = true;
-    f_ = nullptr;
-    return !err_;
+    if (!CloseHandle(f_)) err_ = true;
+    f_ = INVALID_HANDLE_VALUE; VirtualFree(b_, 0, MEM_RELEASE); b_ = nullptr; return !err_;
 }
